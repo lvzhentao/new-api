@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -25,17 +26,17 @@ func commonPointer[T any](value T) *T {
 	return &value
 }
 
-func TestClaudeStreamFinalUsageEstimatesOnlyUncountedUsage(t *testing.T) {
+func TestClaudeStreamBillsOnlyReportedUsage(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, tc := range []struct {
 		name, startUsage, deltaUsage, stopReason string // no deltaUsage: the stream broke before message_delta
 		streamText                               bool
 		wantInput, wantOutput                    int
-		wantLocalCount                           bool
+		wantEmpty                                bool
 	}{
 		{name: "cache-only refusal keeps zeros", startUsage: `{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":20000,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":20000}}`, deltaUsage: `{"output_tokens":0}`, stopReason: "refusal"},
-		{name: "broken stream keeps cache-only input", startUsage: `{"input_tokens":0,"output_tokens":1,"cache_read_input_tokens":50000}`, streamText: true, wantOutput: 2, wantLocalCount: true},
-		{name: "zeros after streamed text are estimated", startUsage: `{"input_tokens":0,"output_tokens":0}`, deltaUsage: `{"output_tokens":0}`, stopReason: "end_turn", streamText: true, wantInput: 1200, wantOutput: 2, wantLocalCount: true},
+		{name: "broken stream keeps cache-only input", startUsage: `{"input_tokens":0,"output_tokens":1,"cache_read_input_tokens":50000}`, streamText: true, wantOutput: 1},
+		{name: "explicit zeros after streamed text stay free", startUsage: `{"input_tokens":0,"output_tokens":0}`, deltaUsage: `{"output_tokens":0}`, stopReason: "end_turn", streamText: true, wantEmpty: true},
 		{name: "zero delta input keeps start input", startUsage: `{"input_tokens":1000,"output_tokens":1}`, deltaUsage: `{"input_tokens":0,"output_tokens":50}`, stopReason: "end_turn", streamText: true, wantInput: 1000, wantOutput: 50},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -57,7 +58,12 @@ func TestClaudeStreamFinalUsageEstimatesOnlyUncountedUsage(t *testing.T) {
 			HandleStreamFinalResponse(c, info, state)
 			assert.Equal(t, tc.wantInput, state.Usage.PromptTokens)
 			assert.Equal(t, tc.wantOutput, state.Usage.CompletionTokens)
-			assert.Equal(t, tc.wantLocalCount, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+			assert.False(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+			if tc.wantEmpty {
+				assert.Equal(t, dto.ClaudeStreamUsageUnverified, state.Usage.ClaudeStreamUsageSource)
+				assert.Nil(t, state.Usage.BillingUsage)
+				return
+			}
 			canonical, ok := state.Usage.BillingUsage.CanonicalUsage()
 			require.True(t, ok)
 			assert.Equal(t, tc.wantInput, canonical.PromptTokens, "settlement must bill the same input")
@@ -86,7 +92,7 @@ func TestClaudeStreamErrorRetriesOnlyBeforeTheClientGotEvents(t *testing.T) {
 	}{
 		{name: "error before any event may retry", format: types.RelayFormatClaude, events: []string{overloaded}, wantErr: true, wantRetry: true},
 		{name: "error after message_start ends the stream unbilled", format: types.RelayFormatClaude, events: []string{start, overloaded}, wantErr: true},
-		{name: "error after output reaches the client and bills it", format: types.RelayFormatClaude, events: []string{start, thinking, overloaded}, wantInput: 1000, wantOutput: 2, wantBody: []string{"event: error\n", `"type":"overloaded_error"`}},
+		{name: "error after output reaches the client and bills it", format: types.RelayFormatClaude, events: []string{start, thinking, overloaded}, wantInput: 1000, wantOutput: 1, wantBody: []string{"event: error\n", `"type":"overloaded_error"`}},
 		{name: "converted chat stream gets the error and bills the output", format: types.RelayFormatOpenAI, events: []string{start, thinking, overloaded}, wantInput: 1000, wantOutput: 2, wantBody: []string{`"error":`, `"overloaded_error"`, "data: [DONE]"}},
 		{name: "converted responses stream bills the output before response.failed", format: types.RelayFormatOpenAIResponses, events: []string{start, thinking, overloaded}, wantInput: 1000, wantOutput: 2, wantBody: []string{"event: response.failed\n"}},
 		{name: "converted responses stream failing before output is free", format: types.RelayFormatOpenAIResponses, events: []string{start, overloaded}, wantBody: []string{"event: response.failed\n"}},
@@ -349,7 +355,7 @@ func TestFormatClaudeResponseInfo_ContentBlockDelta(t *testing.T) {
 
 // A stream cut off during an agent tool call must still estimate the call's
 // output tokens when the final usage never arrives.
-func TestClaudeStreamFallbackCountsInterruptedToolUse(t *testing.T) {
+func TestConvertedChatStreamFallbackCountsInterruptedToolUse(t *testing.T) {
 	claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
 	events := []*dto.ClaudeResponse{
 		{Type: "content_block_start", ContentBlock: &dto.ClaudeMediaMessage{Type: "tool_use", Id: "toolu_1", Name: "read_file"}},
@@ -363,7 +369,7 @@ func TestClaudeStreamFallbackCountsInterruptedToolUse(t *testing.T) {
 
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	info := &relaycommon.RelayInfo{
-		RelayFormat: types.RelayFormatClaude,
+		RelayFormat: types.RelayFormatOpenAI,
 		ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-sonnet-5"},
 	}
 	info.SetEstimatePromptTokens(100)
@@ -642,4 +648,128 @@ func TestClaudeThinkingTokensMapToOpenAIReasoningTokens(t *testing.T) {
 			assert.Equal(t, tc.want, usage.CompletionTokenDetails.ReasoningTokens)
 		}
 	})
+}
+
+func TestNativeClaudeStreamReportedUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const (
+		start = `{"type":"message_start","message":{"id":"msg_1","model":"claude-test","usage":%s}}`
+		text  = `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}`
+		delta = `{"type":"message_delta","vendor_trace":"keep","delta":{"stop_reason":"end_turn"},"usage":%s}`
+		stop  = `{"type":"message_stop"}`
+	)
+	run := func(t *testing.T, events ...string) (*dto.Usage, []string, *relaycommon.ResponsesUsageInfo) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatClaude, IsStream: true, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-test"}}
+		info.SetEstimatePromptTokens(1200)
+		state := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+		var frames []string
+		for _, event := range events {
+			offset := w.Body.Len()
+			require.Nil(t, HandleStreamResponseData(c, info, state, event))
+			kind := ojson.Get(event, "type").String()
+			frame, ok := strings.CutPrefix(w.Body.String()[offset:], "event: "+kind+"\ndata: ")
+			require.True(t, ok, "expected %s in order", kind)
+			frame, ok = strings.CutSuffix(frame, "\n\n")
+			require.True(t, ok)
+			require.Equal(t, kind, ojson.Get(frame, "type").String())
+			frames = append(frames, frame)
+		}
+		offset := w.Body.Len()
+		HandleStreamFinalResponse(c, info, state)
+		assert.Equal(t, offset, w.Body.Len(), "finalization must not invent an SSE event")
+		assert.False(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+		return state.Usage, frames, info.ResponsesUsageInfo
+	}
+	t.Run("trusted nested counts are visible on the same frame and cumulative", func(t *testing.T) {
+		nested := `{"vendor_units":"keep","billing_usage":{"source":"claude_messages","semantic":"anthropic","claude_usage":{"input_tokens":73,"output_tokens":%d}}}`
+		final := fmt.Sprintf(delta, fmt.Sprintf(nested, 29))
+		usage, frames, _ := run(t, fmt.Sprintf(start, fmt.Sprintf(nested, 1)), text, final, final, stop)
+		for i, path := range map[int]string{0: "message.usage.", 2: "usage.", 3: "usage."} {
+			assert.Equal(t, "73", ojson.Get(frames[i], path+"input_tokens").Raw)
+			assert.Equal(t, "keep", ojson.Get(frames[i], path+"vendor_units").String())
+		}
+		assert.Equal(t, "1", ojson.Get(frames[0], "message.usage.output_tokens").Raw)
+		assert.Equal(t, "29", ojson.Get(frames[2], "usage.output_tokens").Raw)
+		assert.Equal(t, "29", ojson.Get(frames[3], "usage.output_tokens").Raw)
+		assert.Equal(t, "keep", ojson.Get(frames[2], "vendor_trace").String())
+		assert.Equal(t, text, frames[1])
+		canonical, ok := usage.BillingUsage.CanonicalUsage()
+		require.True(t, ok)
+		assert.Equal(t, 73, canonical.PromptTokens)
+		assert.Equal(t, 29, canonical.CompletionTokens)
+		assert.Equal(t, 102, usage.TotalTokens)
+	})
+	for _, tc := range []struct {
+		name, deltaUsage string
+		output           int
+	}{
+		{"real cache categories and explicit final output zero", `{"output_tokens":0}`, 0},
+		{"zero input and cache placeholders still accept final output", `{"input_tokens":0,"output_tokens":29,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}}`, 29},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := `{"input_tokens":17,"output_tokens":1,"cache_read_input_tokens":41,"cache_creation_input_tokens":23,"cache_creation":{"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":18}}`
+			usage, frames, _ := run(t, fmt.Sprintf(start, report), text, fmt.Sprintf(delta, tc.deltaUsage), stop)
+			for field, expected := range map[string]int{"input_tokens": 17, "output_tokens": tc.output, "cache_read_input_tokens": 41, "cache_creation_input_tokens": 23, "cache_creation.ephemeral_5m_input_tokens": 5, "cache_creation.ephemeral_1h_input_tokens": 18} {
+				assert.Equal(t, fmt.Sprint(expected), ojson.Get(frames[2], "usage."+field).Raw, field)
+			}
+			canonical, ok := usage.BillingUsage.CanonicalUsage()
+			require.True(t, ok)
+			assert.Equal(t, 17, canonical.PromptTokens)
+			assert.Equal(t, tc.output, canonical.CompletionTokens)
+			assert.Equal(t, 41, canonical.PromptTokensDetails.CachedTokens)
+			assert.Equal(t, 23, canonical.PromptTokensDetails.CachedCreationTokens)
+			assert.Equal(t, 5, canonical.ClaudeCacheCreation5mTokens)
+			assert.Equal(t, 18, canonical.ClaudeCacheCreation1hTokens)
+		})
+	}
+	t.Run("rejected frames cannot add tool charges to previously verified usage", func(t *testing.T) {
+		bad := `{"output_tokens":29,"server_tool_use":{"web_search_requests":9,"code_execution_requests":7},"billing_usage":{"source":"claude_messages",%s,"claude_usage":{"output_tokens":29,"server_tool_use":{"web_fetch_requests":6}}}}`
+		usage, frames, tools := run(t, fmt.Sprintf(start, `{"input_tokens":73,"output_tokens":1}`),
+			fmt.Sprintf(delta, `{"output_tokens":3,"server_tool_use":{"web_fetch_requests":4}}`),
+			fmt.Sprintf(delta, `{"server_tool_use":{"web_search_requests":2}}`),
+			fmt.Sprintf(delta, fmt.Sprintf(bad, `"semantic":"anthropic","estimated":true`)),
+			fmt.Sprintf(delta, fmt.Sprintf(bad, `"semantic":"openai"`)), stop)
+		assert.Equal(t, "4", ojson.Get(frames[1], "usage.server_tool_use.web_fetch_requests").Raw)
+		assert.Equal(t, "2", ojson.Get(frames[2], "usage.server_tool_use.web_search_requests").Raw)
+		for _, frame := range frames[3:5] {
+			assert.NotContains(t, frame, "web_search_requests")
+			assert.NotContains(t, frame, "web_fetch_requests")
+			assert.NotContains(t, frame, "code_execution_requests")
+		}
+		canonical, ok := usage.BillingUsage.CanonicalUsage()
+		require.True(t, ok)
+		assert.Equal(t, 73, canonical.PromptTokens)
+		assert.Equal(t, 3, canonical.CompletionTokens)
+		require.NotNil(t, tools)
+		calls := map[string]int{}
+		for name, tool := range tools.BuiltInTools {
+			calls[name] = tool.CallCount
+		}
+		assert.Equal(t, map[string]int{"web_search": 2, "web_fetch": 4}, calls)
+	})
+	for _, tc := range []struct{ name, report string }{
+		{"estimated sidecar with positive mirror", `{"input_tokens":73,"output_tokens":29,"billing_usage":{"source":"claude_messages","semantic":"anthropic","estimated":true,"claude_usage":{"input_tokens":73,"output_tokens":29}}}`},
+		{"negative standard count", `{"input_tokens":-1,"output_tokens":29}`},
+		{"negative nested count", `{"billing_usage":{"source":"claude_messages","semantic":"anthropic","claude_usage":{"input_tokens":73,"output_tokens":-1}}}`},
+		{"contradictory source and semantic", `{"billing_usage":{"source":"claude_messages","semantic":"openai","claude_usage":{"input_tokens":73}}}`},
+		{"multiple provider payloads", `{"billing_usage":{"source":"claude_messages","semantic":"anthropic","claude_usage":{"input_tokens":73},"openai_usage":{"prompt_tokens":73}}}`},
+		{"interrupted without usage", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := []string{fmt.Sprintf(start, "{}"), text}
+			if tc.report != "" {
+				events = append(events, fmt.Sprintf(delta, tc.report), stop)
+			}
+			usage, _, _ := run(t, events...)
+			assert.Zero(t, usage.PromptTokens)
+			assert.Zero(t, usage.CompletionTokens)
+			assert.Zero(t, usage.TotalTokens)
+			assert.Nil(t, usage.BillingUsage)
+			assert.Equal(t, dto.ClaudeStreamUsageUnverified, usage.ClaudeStreamUsageSource)
+		})
+	}
 }

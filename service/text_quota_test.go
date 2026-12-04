@@ -1709,3 +1709,71 @@ func TestPostTextConsumeQuotaLogsMissingUsageAsStructuredContent(t *testing.T) {
 		map[string]any{"key": "Upstream returned no usage, so nothing was charged (possibly an upstream timeout)"},
 	}, other["content_parts"])
 }
+
+func TestClaudeStreamUsageSettlement(t *testing.T) {
+	const id, starting, reservation = 63, 10_000, 500
+	const key = "claude-stream-test"
+	for _, tc := range []struct {
+		name, expr, source string
+		prompt, quota      int
+		failedEvaluation   bool
+	}{
+		{"unverified_legacy", "", dto.ClaudeStreamUsageUnverified, 0, 0, false},
+		{"unverified_tiered", `tier("request", fixed(0.01))`, dto.ClaudeStreamUsageUnverified, 0, 0, false},
+		{"verified_evaluation_failed", `p == 12 ? tier("error", param("missing") * p) : tier("other", p)`, "billing_usage", 12, 0, true},
+		{"verified_fixed_zero_retains_tool_fee", `tier("free", fixed(0))`, "billing_usage", 12, 5000, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			truncate(t)
+			seedUser(t, id, starting)
+			seedToken(t, id, id, key, starting)
+			seedChannel(t, id)
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+			info := &relaycommon.RelayInfo{
+				UserId: id, TokenId: id, TokenKey: key, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: id},
+				OriginModelName: "claude-search-preview", RelayFormat: types.RelayFormatClaude, IsStream: true,
+				StartTime: time.Now(), ForcePreConsume: true, UserSetting: dto.UserSetting{BillingPreference: "wallet_only"},
+				PriceData: hosttypes.PriceData{UsePrice: true, ModelPrice: 0.01, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},
+			}
+			if tc.expr != "" {
+				info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{BillingMode: "tiered_expr", ExprString: tc.expr, ExprHash: billingexpr.ExprHashString(tc.expr), QuotaPerUnit: common.QuotaPerUnit, GroupRatio: 1}
+			}
+			info.SetEstimatePromptTokens(100)
+			require.Nil(t, PreConsumeBilling(ctx, reservation, info))
+			require.Equal(t, starting-reservation, getUserQuota(t, id))
+			require.Equal(t, starting-reservation, getTokenRemainQuota(t, id))
+			PostTextConsumeQuota(ctx, info, &dto.Usage{ClaudeStreamUsageSource: tc.source, TotalTokens: 99,
+				BillingUsage: dto.NewClaudeMessagesBillingUsage(&dto.ClaudeUsage{InputTokens: 12}),
+			}, nil)
+			assert.Equal(t, starting-tc.quota, getUserQuota(t, id))
+			assert.Equal(t, starting-tc.quota, getTokenRemainQuota(t, id))
+			log := getLastLog(t)
+			require.NotNil(t, log)
+			assert.Equal(t, model.LogTypeConsume, log.Type)
+			assert.Equal(t, tc.quota, log.Quota)
+			assert.Equal(t, tc.prompt, log.PromptTokens)
+			assert.Zero(t, log.CompletionTokens)
+			var other map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+			if tc.quota == 0 {
+				assert.NotContains(t, other, "tool_surcharges")
+				assert.NotContains(t, other, "fixed_price")
+			} else {
+				assert.Contains(t, other, "tool_surcharges")
+				assert.Equal(t, float64(0), other["fixed_price"])
+			}
+			admin, ok := other["admin_info"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, tc.source, admin["claude_stream_usage_source"])
+			if tc.source == dto.ClaudeStreamUsageUnverified {
+				assert.Equal(t, "unverified", admin["usage_billing_path"])
+			}
+			if tc.failedEvaluation {
+				assert.Equal(t, "tiered_evaluation_failed", admin["claude_stream_settlement_failure"])
+			} else {
+				assert.NotContains(t, admin, "claude_stream_settlement_failure")
+			}
+		})
+	}
+}

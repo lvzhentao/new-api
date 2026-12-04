@@ -16,7 +16,6 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/setting/model_setting"
 
 	"github.com/gin-gonic/gin"
 )
@@ -64,24 +63,6 @@ func buildOpenAIStyleUsageFromClaudeUsage(usage *dto.Usage) dto.Usage {
 	return *mapped
 }
 
-func buildMessageDeltaPatchUsage(claudeResponse *dto.ClaudeResponse, claudeInfo *ClaudeResponseInfo) *dto.ClaudeUsage {
-	return relayconvert.BuildMessageDeltaPatchUsage(claudeResponse, claudeInfo)
-}
-
-func shouldSkipClaudeMessageDeltaUsagePatch(info *relaycommon.RelayInfo) bool {
-	if model_setting.GetGlobalSettings().PassThroughRequestEnabled {
-		return true
-	}
-	if info == nil {
-		return false
-	}
-	return info.ChannelSetting.PassThroughBodyEnabled
-}
-
-func patchClaudeMessageDeltaUsageData(data string, usage *dto.ClaudeUsage) string {
-	return relayconvert.PatchClaudeMessageDeltaUsageData(data, usage)
-}
-
 func FormatClaudeResponseInfo(claudeResponse *dto.ClaudeResponse, oaiResponse *dto.ChatCompletionsStreamResponse, claudeInfo *ClaudeResponseInfo) bool {
 	return relayconvert.FormatClaudeResponseInfo(claudeResponse, oaiResponse, claudeInfo)
 }
@@ -109,18 +90,32 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		info.StreamStatus.MarkCompleted()
 	}
 	if info.RelayFormat == types.RelayFormatClaude {
-		FormatClaudeResponseInfo(&claudeResponse, nil, claudeInfo)
-
-		if claudeResponse.Type == "message_start" {
-			// message_start, 获取usage
+		var usagePath string
+		var wire *dto.ClaudeUsage
+		switch claudeResponse.Type {
+		case "message_start":
 			if claudeResponse.Message != nil {
+				claudeInfo.ResponseId = claudeResponse.Message.Id
+				claudeInfo.Model = claudeResponse.Message.Model
 				info.UpstreamModelName = claudeResponse.Message.Model
+				usagePath, wire = "message.usage", claudeResponse.Message.Usage
 			}
-		} else if claudeResponse.Type == "message_delta" {
-			// 确保 message_delta 的 usage 包含完整的 input_tokens 和 cache 相关字段
-			// 解决 AWS Bedrock 等上游返回的 message_delta 缺少这些字段的问题
-			if !shouldSkipClaudeMessageDeltaUsagePatch(info) {
-				data = patchClaudeMessageDeltaUsageData(data, buildMessageDeltaPatchUsage(&claudeResponse, claudeInfo))
+		case "message_delta":
+			claudeInfo.Done = true
+			usagePath, wire = "usage", claudeResponse.Usage
+		default:
+			// Preserve upstream's started-stream error handling for delivered content.
+			FormatClaudeResponseInfo(&claudeResponse, nil, claudeInfo)
+		}
+		if usagePath != "" {
+			patched, receipt, frameAccepted, patchErr := applyNativeClaudeStreamUsage(data, usagePath, wire, claudeInfo.Usage)
+			if patchErr != nil {
+				return types.NewError(patchErr, types.ErrorCodeBadResponseBody)
+			}
+			data, claudeInfo.Usage = patched, receipt
+			// 账务与客户侧同一份证据，不让坏帧的工具附费借用前一帧的有效用量。
+			if !frameAccepted && claudeResponse.Usage != nil {
+				claudeResponse.Usage.ServerToolUse = nil
 			}
 		}
 		countClaudeStreamBillableTools(info, &claudeResponse)
@@ -326,6 +321,12 @@ func HandleStartedStreamError(c *gin.Context, info *relaycommon.RelayInfo, claud
 // completeClaudeStreamUsage fills the usage a stream left unreported from the
 // streamed content and finalizes its billing usage.
 func completeClaudeStreamUsage(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo) {
+	if info.RelayFormat == types.RelayFormatClaude {
+		if claudeInfo.Usage == nil || claudeInfo.Usage.ClaudeStreamUsageSource == "" {
+			claudeInfo.Usage = &dto.Usage{UsageSemantic: dto.BillingUsageSemanticAnthropic, ClaudeStreamUsageSource: dto.ClaudeStreamUsageUnverified}
+		}
+		return
+	}
 	// Claude input_tokens excludes cache reads and writes, so a fully cached
 	// prompt reports zero input; the prompt is uncounted only when the total
 	// with cache is zero as well. Zero output is uncounted only when content

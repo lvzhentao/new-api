@@ -244,6 +244,10 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 		UsageSemantic:         usageSemanticFromUsage(relayInfo, usage),
 	}
 	summary.IsClaudeUsageSemantic = summary.UsageSemantic == "anthropic"
+	if usage != nil && usage.ClaudeStreamUsageSource == dto.ClaudeStreamUsageUnverified {
+		// 没有可信上游用量时，仅保留日志元数据，不计算估算量、按次价格或工具附费。
+		return summary
+	}
 
 	if usage == nil {
 		usage = &dto.Usage{
@@ -399,11 +403,16 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) 
 
 func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []*common.Message) {
 	originUsage := usage
-	billingUsage := effectiveBillingUsage(usage)
+	var claudeStreamSource string
+	if usage != nil {
+		claudeStreamSource = usage.ClaudeStreamUsageSource
+	}
+	unverifiedClaudeStream := claudeStreamSource == dto.ClaudeStreamUsageUnverified
+	billingUsage := usage
 	if usage == nil {
 		extraContent = append(extraContent, common.NewMessage("Upstream returned no usage"))
-	}
-	if originUsage != nil {
+	} else if !unverifiedClaudeStream {
+		billingUsage = effectiveBillingUsage(usage)
 		ObserveChannelAffinityUsageCacheByRelayFormat(ctx, billingUsage, relayInfo.GetFinalRequestRelayFormat())
 	}
 
@@ -413,6 +422,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	var tieredResult *billingexpr.TieredResult
 	var tieredTokens billingexpr.TokenParams
 	tieredBillingApplied := false
+	claudeStreamPriceFailed := false
 	snap := relayInfo.TieredBillingSnapshot
 	// Providers normally estimate missing usage before settlement. Preserve the
 	// same prompt estimate when a fixed-price expression reaches us without it;
@@ -420,14 +430,21 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	if billingUsage == nil && snap != nil && billingexpr.UsesFixedPricingByHash(snap.ExprString, snap.ExprHash) {
 		billingUsage = &dto.Usage{PromptTokens: summary.PromptTokens, CompletionTokens: summary.CompletionTokens, TotalTokens: summary.TotalTokens}
 	}
-	if billingUsage != nil {
+	if billingUsage != nil && !unverifiedClaudeStream {
 		var tieredUsedVars map[string]bool
 		if snap := relayInfo.TieredBillingSnapshot; snap != nil {
 			tieredUsedVars = billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash)
 		}
 		tieredTokens = BuildTieredTokenParams(billingUsage, summary.IsClaudeUsageSemantic, tieredUsedVars)
 		tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, tieredTokens)
-		if tieredOk {
+		if tieredOk && tieredRes == nil && claudeStreamSource != "" {
+			// 求值失败只得到预扣兜底，并非实际费用。保留可信 token 数以供核对。
+			claudeStreamPriceFailed = true
+			summary.Quota = 0
+			summary.AudioInputPrice = 0
+			summary.ToolSurchargeItems = nil
+			summary.ToolCallSurchargeQuota = decimal.Zero
+		} else if tieredOk {
 			tieredBillingApplied = true
 			tieredResult = tieredRes
 			summary.Quota = composeTieredTextQuota(relayInfo, summary, tieredQuota, tieredRes)
@@ -497,7 +514,17 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	} else {
 		other = GenerateTextOtherInfo(ctx, relayInfo, summary.ModelRatio, summary.GroupRatio, summary.CompletionRatio, summary.CacheTokens, summary.CacheRatio, summary.ModelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
 	}
-	appendUsageBillingPathForLog(other, common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens), originUsage)
+	if claudeStreamSource != "" {
+		other.SetAdmin("claude_stream_usage_source", claudeStreamSource)
+		if claudeStreamPriceFailed {
+			other.SetAdmin("claude_stream_settlement_failure", "tiered_evaluation_failed")
+		}
+	}
+	if unverifiedClaudeStream {
+		other.SetAdmin("usage_billing_path", dto.ClaudeStreamUsageUnverified)
+	} else {
+		appendUsageBillingPathForLog(other, common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens), originUsage)
+	}
 	if adminRejectReason != "" {
 		other.SetAdmin("reject_reason", adminRejectReason)
 	}
@@ -535,7 +562,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		// to cache_creation_tokens.
 		other.SetPublic("cache_write_tokens", cacheWriteTokens)
 	}
-	if relayInfo.GetFinalRequestRelayFormat() != types.RelayFormatClaude && billingUsage != nil && billingUsage.UsageSource != "" && billingUsage.InputTokens > 0 {
+	if !unverifiedClaudeStream && relayInfo.GetFinalRequestRelayFormat() != types.RelayFormatClaude && billingUsage != nil && billingUsage.UsageSource != "" && billingUsage.InputTokens > 0 {
 		// input_tokens_total: explicit normalized total input used by the usage log UI.
 		// Only write this field when upstream/current conversion has already provided a
 		// reliable total input value and tagged the usage source. Do not infer it from
