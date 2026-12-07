@@ -62,6 +62,9 @@ func ModelMappedHelper(c *gin.Context, info *relaycommon.RelayInfo, request dto.
 		}
 	}
 
+	if info.IsModelMapped && (voiceMeter(info.OriginModelName) != "" || voiceMeter(info.UpstreamModelName) != "") {
+		return errors.New("strict voice metering requires matching upstream and billing models")
+	}
 	if request != nil {
 		request.SetModelName(info.UpstreamModelName)
 	}

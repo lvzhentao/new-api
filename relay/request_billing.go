@@ -6,11 +6,13 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
 )
@@ -36,9 +38,19 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 		}
 	}
 
-	tokens, err := service.EstimateRequestToken(c, meta, info)
-	if err != nil {
-		return types.NewError(err, types.ErrorCodeCountTokenFailed)
+	skipTokenEstimate := false
+	if _, ok := info.Request.(*dto.AudioRequest); ok && billing_setting.GetBillingMode(info.GetBillingModelName()) == billing_setting.BillingModeTieredExpr {
+		expr, _ := billing_setting.GetBillingExpr(info.GetBillingModelName())
+		vars := billingexpr.UsedVarsByHash(expr, billingexpr.ExprHashString(expr))
+		skipTokenEstimate = vars["input_audio_seconds"] || vars["input_utf8_bytes"]
+	}
+	var tokens int
+	if !skipTokenEstimate {
+		var err error
+		tokens, err = service.EstimateRequestToken(c, meta, info)
+		if err != nil {
+			return types.NewError(err, types.ErrorCodeCountTokenFailed)
+		}
 	}
 	info.SetEstimatePromptTokens(tokens)
 

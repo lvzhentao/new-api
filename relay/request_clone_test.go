@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -376,5 +377,87 @@ func BenchmarkRequestDeepCopy(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+func TestStrictImageRejectsOverrideBeforeReservation(t *testing.T) {
+	const model = "gpt-image-2"
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"gpt-image-2","prompt":"test"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, model)
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "://unusable")
+	common.SetContextKey(c, constant.ContextKeyChannelParamOverride, map[string]any{"model": "gpt-image-1.5"})
+	info := relaycommon.GenRelayInfoImage(c, &dto.ImageRequest{Model: model, Prompt: "test"})
+	info.StrictImageTokenBilling = true
+	apiErr := ImageHelper(c, info)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+	assert.Contains(t, apiErr.Error(), "strict image metering")
+	assert.Zero(t, info.ImageRequestCount, "must not enter the reservation or dispatch path")
+}
+
+func TestStrictImageOutboundModel(t *testing.T) {
+	const model = "gpt-image-2"
+	var form bytes.Buffer
+	formWriter := multipart.NewWriter(&form)
+	require.NoError(t, formWriter.WriteField("model", model))
+	part, err := formWriter.CreateFormFile("image", "source.png")
+	require.NoError(t, err)
+	_, err = part.Write([]byte("image data"))
+	require.NoError(t, err)
+	require.NoError(t, formWriter.Close())
+	multipartType := formWriter.FormDataContentType()
+	var duplicateForm bytes.Buffer
+	duplicateWriter := multipart.NewWriter(&duplicateForm)
+	require.NoError(t, duplicateWriter.SetBoundary(formWriter.Boundary()))
+	require.NoError(t, duplicateWriter.WriteField("model", model))
+	require.NoError(t, duplicateWriter.WriteField("model", "gpt-image-1.5"))
+	require.NoError(t, duplicateWriter.Close())
+
+	for _, tc := range []struct {
+		name, contentType, body, mapped string
+		passthrough, allowed            bool
+	}{
+		{"converted JSON", "application/json", `{"model":"gpt-image-2","image":"data"}`, model, false, true},
+		{"edited model", "application/json", `{"model":"gpt-image-1.5"}`, model, false, false},
+		{"mapped passthrough", "application/json", `{"model":"gpt-image-2"}`, "different", true, false},
+		{"replayable JSON", "application/json", `{"model":"gpt-image-2"}`, model, true, true},
+		{"missing JSON", "application/json", `{"prompt":"image"}`, model, true, false},
+		{"duplicate JSON", "application/json", `{"model":"gpt-image-2","model":"gpt-image-2"}`, model, true, false},
+		{"ambiguous JSON case", "application/json", `{"model":"gpt-image-2","MODEL":"wrong"}`, model, true, false},
+		{"converted multipart", multipartType, form.String(), model, false, true},
+		{"replayable multipart", multipartType, form.String(), model, true, true},
+		{"duplicate multipart", multipartType, duplicateForm.String(), model, true, false},
+		{"truncated multipart", multipartType, strings.TrimSuffix(form.String(), "--\r\n"), model, true, false},
+		{"wrong media type", "text/plain", `{"model":"gpt-image-2"}`, model, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", nil)
+			c.Request.Header.Set("Content-Type", tc.contentType)
+			info := &relaycommon.RelayInfo{OriginModelName: model, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: tc.mapped}}
+			raw := []byte(tc.body)
+			var wire io.Reader = bytes.NewBuffer(raw)
+			var jsonBytes []byte
+			if tc.passthrough {
+				storage, err := common.CreateBodyStorage(raw)
+				require.NoError(t, err)
+				defer storage.Close()
+				wire = common.NewReplayableBodyReader(storage)
+			} else if tc.contentType == "application/json" {
+				jsonBytes = raw
+			}
+			err := validateStrictImageOutboundModel(c, info, wire, jsonBytes)
+			if tc.allowed {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+			after, err := io.ReadAll(wire)
+			require.NoError(t, err)
+			assert.Equal(t, raw, after, "validation must not consume the outbound body")
+		})
 	}
 }

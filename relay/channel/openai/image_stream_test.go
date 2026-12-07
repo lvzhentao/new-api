@@ -631,3 +631,202 @@ func TestOpenaiImageStreamHandlerRecordsUpstreamErrorEvent(t *testing.T) {
 	require.Contains(t, recorder.Body.String(), `event: upstream_error`)
 	require.Contains(t, recorder.Body.String(), `stream ID 77`)
 }
+
+func TestStrictOpenAIImageSettlementEvidence(t *testing.T) {
+	const img2 = `{"input_tokens":10,"output_tokens":8,"total_tokens":18,"input_tokens_details":{"text_tokens":4,"image_tokens":6,"cached_tokens":3}}`
+	const out15 = `,"output_tokens_details":{"text_tokens":2,"image_tokens":6}`
+	const cache = `,"cached_tokens_details":{"text_tokens":1,"image_tokens":2}`
+	img15 := strings.TrimSuffix(img2, "}}") + cache + "}" + out15 + "}"
+	t.Run("only the published image 1.5 snapshot is equivalent", func(t *testing.T) {
+		for _, reported := range []string{"gpt-image-1.5-2025-12-16", "gpt-image-1.5-2025-12-17"} {
+			body := `{"model":"` + reported + `","data":[{"url":"image"}],"usage":` + img15 + `}`
+			c, _, r, i := newImageTestContext(t, body, "application/json", false)
+			i.StrictImageTokenBilling, i.OriginModelName = true, "gpt-image-1.5"
+			_, e := OpenaiImageHandler(c, i, r)
+			require.Nil(t, e)
+			if reported == "gpt-image-1.5-2025-12-16" {
+				require.NotNil(t, i.StrictImageUsage)
+			} else {
+				require.Nil(t, i.StrictImageUsage)
+				assert.Equal(t, "upstream_image_model_mismatch", i.StrictImageUsageFailure)
+			}
+		}
+	})
+	for _, tc := range []struct {
+		name, model, usage string
+		valid              bool
+	}{
+		{"direct 2 ignores cache discount", "gpt-image-2", img2, true},
+		{"direct snapshot", "gpt-image-2-2026-04-21", img2, true},
+		{"split cache and outputs", "gpt-image-1.5", img15, true},
+		{"derived output remainder", "gpt-image-1.5", strings.Replace(img15, `"text_tokens":2,"image_tokens":6`, `"text_tokens":2`, 1), true},
+		{"explicit uncached", "gpt-image-1.5", strings.Replace(img15, `"cached_tokens":3`+cache, `"cached_tokens":0`, 1), true},
+		{"missing cache aggregate", "gpt-image-1.5", strings.Replace(img15, `,"cached_tokens":3`+cache, "", 1), false},
+		{"cache cannot be attributed", "gpt-image-1.5", strings.Replace(img15, cache, "", 1), false},
+		{"contradictory cache", "gpt-image-1.5", strings.Replace(img15, `"cached_tokens":3`, `"cached_tokens":2`, 1), false},
+		{"missing output split", "gpt-image-1.5", strings.Replace(img15, out15, "", 1), false},
+		{"explicit text output for image only model", "gpt-image-2", img15, false},
+		{"missing input zero is not zero", "gpt-image-2", strings.Replace(img2, `"text_tokens":4,`, "", 1), false},
+		{"inconsistent total", "gpt-image-2", strings.Replace(img2, `"total_tokens":18`, `"total_tokens":19`, 1), false},
+		{"negative", "gpt-image-2", strings.Replace(img2, `"output_tokens":8`, `"output_tokens":-8`, 1), false},
+		{"fractional", "gpt-image-2", strings.Replace(img2, `"output_tokens":8`, `"output_tokens":8.1`, 1), false},
+		{"numeric string", "gpt-image-2", strings.Replace(img2, `"output_tokens":8`, `"output_tokens":"8"`, 1), false},
+		{"overflow", "gpt-image-2", strings.Replace(img2, `"output_tokens":8`, `"output_tokens":9223372036854775808`, 1), false},
+		{"duplicate field", "gpt-image-2", strings.Replace(img2, `"output_tokens":8`, `"output_tokens":9000,"output_tokens":8`, 1), false},
+		{"explicit zero", "gpt-image-2", `{"input_tokens":0,"output_tokens":0,"total_tokens":0,"input_tokens_details":{"text_tokens":0,"image_tokens":0}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, stream := range []bool{false, true} {
+				c, w, resp, info := newImageTestContext(t, `{"data":[{"url":"first"},{"url":"second"}],"usage":`+tc.usage+`}`, "application/json", stream)
+				info.StrictImageTokenBilling, info.OriginModelName = true, tc.model
+				handle := OpenaiImageHandler
+				if stream {
+					handle = OpenaiImageStreamHandler
+				}
+				_, apiErr := handle(c, info, resp)
+				require.Nil(t, apiErr)
+				if stream && tc.valid {
+					assert.Equal(t, 1, strings.Count(w.Body.String(), `"usage":`), "JSON request-wide usage must be forwarded once")
+				}
+				assert.Contains(t, w.Body.String(), "second")
+				if tc.valid {
+					require.NotNil(t, info.StrictImageUsage)
+					if tc.model == "gpt-image-1.5" {
+						assert.Equal(t, 6, info.StrictImageUsage.CompletionTokenDetails.ImageTokens)
+					} else {
+						assert.Equal(t, info.StrictImageUsage.OutputTokens, info.StrictImageUsage.CompletionTokenDetails.ImageTokens)
+					}
+				} else {
+					assert.Nil(t, info.StrictImageUsage)
+					assert.NotEmpty(t, info.StrictImageUsageFailure)
+				}
+			}
+		})
+	}
+}
+
+func TestStrictImageStreamRequiresUnambiguousCompletion(t *testing.T) {
+	timeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = timeout })
+	const u = `{"input_tokens":3,"output_tokens":5,"total_tokens":8,"input_tokens_details":{"text_tokens":3,"image_tokens":0}}`
+	const final = "data: " + `{"type":"image_generation.completed","b64_json":"first","usage":` + u + "}\n\n"
+	const part = "data: " + `{"type":"image_generation.partial_image","b64_json":"preview"}` + "\n\n"
+	const done = "data: [DONE]\n\n"
+	t.Run("client disconnect after completion", func(t *testing.T) {
+		c, _, r, i := newDisconnectingImageStream(t, final, "first")
+		i.StrictImageTokenBilling, i.OriginModelName = true, "gpt-image-2"
+		_, err := OpenaiImageStreamHandler(c, i, r)
+		require.Nil(t, err)
+		assert.Nil(t, i.StrictImageUsage)
+		assert.Equal(t, "image_stream_interrupted", i.StrictImageUsageFailure)
+	})
+
+	t.Run("reported model is evidence for JSON and native SSE", func(t *testing.T) {
+		for _, id := range []string{"gpt-image-2", "gpt-image-2-2026-04-21", "gpt-image-1.5"} {
+			for _, stream := range []bool{false, true} {
+				body := `{"model":"` + id + `","data":[{"url":"first"}],"usage":` + u + `}`
+				contentType := "application/json"
+				handle := OpenaiImageHandler
+				if stream {
+					handle = OpenaiImageStreamHandler
+					contentType = "text/event-stream"
+					body = strings.Replace(final, `"usage":`, `"model":"`+id+`","usage":`, 1) + done
+				}
+				c, w, r, i := newImageTestContext(t, body, contentType, stream)
+				i.StrictImageTokenBilling, i.OriginModelName = true, "gpt-image-2"
+				_, err := handle(c, i, r)
+				require.Nil(t, err)
+				assert.Contains(t, w.Body.String(), "first")
+				if id == "gpt-image-1.5" {
+					assert.Nil(t, i.StrictImageUsage)
+					assert.Equal(t, "upstream_image_model_mismatch", i.StrictImageUsageFailure)
+				} else {
+					require.NotNil(t, i.StrictImageUsage)
+				}
+			}
+		}
+	})
+
+	t.Run("JSON edit uses edit completion for each forwarded image", func(t *testing.T) {
+		body := `{"data":[{"url":"a"},{"url":"b"}],"usage":` + u + `}`
+		c, w, r, i := newImageTestContext(t, body, "application/json", true)
+		c.Request.URL.Path = "/v1/images/edits"
+		i.StrictImageTokenBilling, i.OriginModelName, i.RelayMode = true, "gpt-image-2", relayconstant.RelayModeImagesEdits
+		_, err := OpenaiImageStreamHandler(c, i, r)
+		require.Nil(t, err)
+		require.NotNil(t, i.StrictImageUsage)
+		assert.Equal(t, 2, strings.Count(w.Body.String(), "event: image_edit.completed"))
+		assert.Equal(t, 2, strings.Count(w.Body.String(), `"type":"image_edit.completed"`))
+		assert.Equal(t, 1, strings.Count(w.Body.String(), `"usage":`))
+	})
+
+	for _, tc := range []struct {
+		name, body string
+		n          int
+		valid      bool
+	}{
+		{"delivered terminal and EOF", part + final, 1, true},
+		{"delivered terminal and done", part + final + done, 1, true},
+		{"no terminal", part + done, 1, false},
+		{"duplicate completion", final + final + done, 1, false},
+		{"multiple ambiguous totals", final + strings.Replace(final, "first", "second", 1) + done, 2, false},
+		{"partial requested batch", final + done, 2, false},
+		{"error after completion", final + "data: {\"type\":\"error\"}\n\n" + done, 1, false},
+		{"unexpected event after completion", final + part + done, 1, false},
+		{"conflicting estimate", "data: {\"usage\":" + u + "}\n\n" + final + done, 1, false},
+		{"malformed event", "data: bad\n\n" + final + done, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _, r, i := newImageTestContext(t, tc.body, "text/event-stream", true)
+			i.StrictImageTokenBilling, i.OriginModelName, i.ImageRequestCount = true, "gpt-image-2", tc.n
+			_, err := OpenaiImageStreamHandler(c, i, r)
+			require.Nil(t, err)
+			if tc.valid {
+				require.NotNil(t, i.StrictImageUsage)
+				assert.Equal(t, 8, i.StrictImageUsage.TotalTokens)
+			} else {
+				assert.Nil(t, i.StrictImageUsage)
+				assert.NotEmpty(t, i.StrictImageUsageFailure)
+			}
+		})
+	}
+}
+
+func TestLegacyImageUsageNormalizesEmptyErrorEnvelope(t *testing.T) {
+	const body = `{"error":{},"data":[{"b64_json":"image"}],"usage":{"input_tokens":4,"output_tokens":8,"total_tokens":12}}`
+	for _, stream := range []bool{false, true} {
+		c, _, r, i := newImageTestContext(t, body, "application/json", stream)
+		handle := OpenaiImageHandler
+		if stream {
+			handle = OpenaiImageStreamHandler
+		}
+		u, e := handle(c, i, r)
+		require.Nil(t, e)
+		require.NotNil(t, u)
+		assert.Equal(t, 4, u.PromptTokens)
+		assert.Equal(t, 8, u.CompletionTokens)
+	}
+}
+
+type imageFlushFailure struct {
+	*httptest.ResponseRecorder
+}
+
+func (*imageFlushFailure) FlushError() error { return io.ErrClosedPipe }
+
+func TestStrictImageJSONReleasesReservationOnFlushError(t *testing.T) {
+	const body = `{"data":[{"url":"image"}],"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3,"input_tokens_details":{"text_tokens":1,"image_tokens":0}}}`
+	c, _, resp, info := newImageTestContext(t, body, "application/json", false)
+	writer := &imageFlushFailure{httptest.NewRecorder()}
+	buffered, _ := gin.CreateTestContext(writer)
+	buffered.Request = c.Request
+	info.StrictImageTokenBilling, info.OriginModelName = true, "gpt-image-2"
+
+	_, err := OpenaiImageHandler(buffered, info, resp)
+
+	require.Nil(t, err)
+	assert.Equal(t, body, writer.Body.String(), "Write accepted all bytes before the flush failure")
+	assert.Nil(t, info.StrictImageUsage)
+	assert.Equal(t, "image_delivery_interrupted", info.StrictImageUsageFailure)
+}

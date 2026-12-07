@@ -353,6 +353,84 @@ func TestModelSquareOrderFollowsSavedSetting(t *testing.T) {
 	}
 }
 
+func TestImageGroupPricingVisibility(t *testing.T) {
+	const price = `tier("standard", p * 5 + img * 8 + c * 30)`
+	const privatePrice = `tier("standard", p * 42)`
+	const modelName = "gpt-image-2-2026-04-21"
+	db := modelManagementDB(t, "sqlite", "")
+	withTieredBillingConfig(t, nil, nil)
+	previous := setting.UserUsableGroups2JSONString()
+	t.Cleanup(func() { require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(previous)) })
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","discount":"Discount"}`))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"gpt-image-2-2026-04-21":0.1}`))
+	prices, err := common.Marshal(map[string]map[string]string{
+		"default": {modelName: price, "gpt-image-2": price}, "private": {modelName: privatePrice}, "unused": {modelName: privatePrice},
+	})
+	require.NoError(t, err)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"billing_setting.image_group_expr": string(prices)}))
+	require.NoError(t, db.Create(&[]model.Channel{
+		{Id: 1, Type: constant.ChannelTypeOpenAI},
+		{Id: 2, Type: constant.ChannelTypeTaskPlugin},
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "default", Model: "gpt-image-2", ChannelId: 2, Enabled: true},
+		{Group: "default", Model: modelName, ChannelId: 1, Enabled: true},
+		{Group: "discount", Model: modelName, ChannelId: 1, Enabled: true},
+		{Group: "private", Model: modelName, ChannelId: 1, Enabled: true},
+		{Group: "unused", Model: modelName, ChannelId: 1, Enabled: false},
+		{Group: "discount", Model: "other", ChannelId: 1, Enabled: true},
+	}).Error)
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+
+	all := pricingByModelName(modelSquareData[[]model.Pricing](t, GetPricing, "/api/pricing", ""))[modelName]
+	assert.Equal(t, map[string]string{"default": price}, all.ImageGroupExpr)
+	assert.Equal(t, 1, all.QuotaType)
+	assert.Equal(t, 0.1, all.ModelPrice)
+	assert.Contains(t, all.Description, "图片输入 $8")
+	assert.Contains(t, all.Description, "按张")
+	assert.NotContains(t, all.Description, "private")
+	assert.NotContains(t, all.Description, "$42")
+	selected := pricingByModelName(modelSquareData[[]model.Pricing](t, GetPricing, "/api/pricing?group=default", ""))
+	assert.Empty(t, selected["gpt-image-2"].ImageGroupExpr) // 该组只有任务插件渠道
+	assert.Contains(t, selected, "other")
+	assert.Equal(t, price, selected[modelName].BillingExpr)
+	assert.Equal(t, 0, selected[modelName].QuotaType)
+	denied := pricingByModelName(modelSquareData[[]model.Pricing](t, GetPricing, "/api/pricing?group=private", ""))[modelName]
+	assert.Empty(t, denied.BillingExpr)
+	assert.Equal(t, all, denied)
+
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default"}`))
+	only := pricingByModelName(modelSquareData[[]model.Pricing](t, GetPricing, "/api/pricing", ""))[modelName]
+	assert.Equal(t, price, only.BillingExpr)
+	assert.Equal(t, "tiered_expr", only.BillingMode)
+	assert.Equal(t, 0, only.QuotaType)
+	assert.Equal(t, 1, pricingByModelName(model.GetPricing())[modelName].QuotaType)
+}
+
+func TestSelectedImageGroupKeepsPluginPrices(t *testing.T) {
+	const expr = `tier("standard", p * 5 + cr * 1.25 + img * 8 + img_cr * 2 + c * 10 + img_o * 32)`
+	price := model.Pricing{
+		ModelName: "gpt-image-1.5", EnableGroup: []string{"member"}, HasTaskPlugin: true,
+		QuotaType: 1, ModelPrice: 0.5, ImageGroupExpr: map[string]string{"member": expr},
+		BillingPluginVariants: []model.PricingPluginVariant{
+			{PluginKey: "fixed", BillingMode: "ratio"},
+			{PluginKey: "dynamic", BillingMode: "tiered_expr", BillingExpr: `tier("image", u("image_count") * 0.07)`},
+		},
+	}
+	visible := map[string]string{"member": "Member"}
+	all := filterPricingByUsableGroups([]model.Pricing{price}, visible, "")[0]
+	assert.Empty(t, all.BillingExpr)
+	assert.Contains(t, all.Description, "文本输出 $10，图片输出 $32")
+	assert.Contains(t, all.Description, "文本缓存输入 $1.25")
+	byGroup := filterPricingByUsableGroups([]model.Pricing{price}, visible, "member")[0]
+	assert.Equal(t, expr, byGroup.BillingExpr)
+	assert.True(t, byGroup.OrdinaryPricing)
+	assert.Equal(t, price.QuotaType, byGroup.QuotaType)
+	assert.Equal(t, price.ModelPrice, byGroup.ModelPrice)
+	assert.Equal(t, price.BillingPluginVariants, byGroup.BillingPluginVariants)
+}
+
 func decodeUserModelsResponse(t *testing.T, recorder *httptest.ResponseRecorder) []string {
 	t.Helper()
 

@@ -643,6 +643,21 @@ function renderModelDetails(target: PricingModel) {
   )
 }
 
+it('shows GPT input, output and cache prices instead of the raw expression', () => {
+  renderModelDetails({
+    ...model,
+    model_name: 'gpt-5.4-nano',
+    billing_mode: 'tiered_expr',
+    billing_usage_schema: undefined,
+    billing_expr:
+      'tier("standard", max(len - cr, 0) * 0.2 + c * 1.25 + cr * 0.02)',
+  })
+  for (const price of ['$0.2', '$1.25', '$0.02', '$0.4', '$2.5', '$0.04']) {
+    expect(screen.getAllByText(price)[0]).toBeVisible()
+  }
+  expect(screen.queryByText('Raw expression')).not.toBeInTheDocument()
+})
+
 it('shows the chat token price beside a plugin that cannot use it when ordinary requests still pay it', async () => {
   renderModelDetails({
     ...model,

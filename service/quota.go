@@ -364,7 +364,9 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 	}
 
 	// record all the consume log even if quota is 0
-	if totalTokens == 0 && !fixedPriceBilling {
+	in := relayInfo.BillingRequestInput
+	metered := tieredRes != nil && in != nil && (in.InputAudioSeconds > 0 || in.InputUTF8Bytes > 0)
+	if totalTokens == 0 && !fixedPriceBilling && !metered {
 		// in this case, must be some error happened
 		// we cannot just return, because we may have to return the pre-consumed quota
 		quota = 0

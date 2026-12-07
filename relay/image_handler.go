@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
@@ -19,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 )
 
@@ -32,6 +36,7 @@ type outboundImageCounter interface {
 func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
 	info.InitChannelMeta(c)
 	info.BillingImageCount = nil
+	info.StrictImageUsage, info.StrictImageUsageFailure = nil, ""
 	info.ImageRequestCount = 0
 
 	imageReq, ok := info.Request.(*dto.ImageRequest)
@@ -189,6 +194,12 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		requestBody = body
 	}
 
+	if info.StrictImageTokenBilling {
+		if err := validateStrictImageOutboundModel(c, info, requestBody, jsonData); err != nil {
+			return types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
+	}
+
 	if billingErr := service.PrepareImageBillingForRequest(c, info, imageCount); billingErr != nil {
 		return billingErr
 	}
@@ -232,11 +243,15 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		imageN = common.QuotaRound(count)
 	}
 
-	if usage.(*dto.Usage).TotalTokens == 0 {
-		usage.(*dto.Usage).TotalTokens = 1
-	}
-	if usage.(*dto.Usage).PromptTokens == 0 {
-		usage.(*dto.Usage).PromptTokens = 1
+	imageUsage := info.StrictImageUsage
+	if !info.StrictImageTokenBilling {
+		imageUsage = usage.(*dto.Usage)
+		if imageUsage.TotalTokens == 0 {
+			imageUsage.TotalTokens = 1
+		}
+		if imageUsage.PromptTokens == 0 {
+			imageUsage.PromptTokens = 1
+		}
 	}
 
 	quality := request.Quality
@@ -256,6 +271,102 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		logContent = append(logContent, common.NewMessage("Image count {{count}}", map[string]any{"count": imageN}))
 	}
 
-	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), logContent)
+	service.PostTextConsumeQuota(c, info, imageUsage, logContent)
+	return nil
+}
+
+// Check the final serialized body, not the request DTO: a channel override,
+// request plugin or body passthrough may otherwise select another price.
+func validateStrictImageOutboundModel(c *gin.Context, info *relaycommon.RelayInfo, body io.Reader, rawJSON []byte) error {
+	mismatch := errors.New("strict image metering requires exactly one matching outbound model")
+	if info.GetUpstreamModelName() != info.OriginModelName || info.OriginModelName == "" {
+		return mismatch
+	}
+	contentType := c.GetHeader("Content-Type")
+	// Plugins cannot edit Content-Type/Encoding. Explicit or passthrough channel
+	// headers can, and a changed multipart boundary changes which form is read.
+	headers, err := channel.ResolveHeaderOverride(info, c)
+	if err != nil {
+		return err
+	}
+	if override := headers["content-type"]; override != "" {
+		contentType = override
+	}
+	if encoding := headers["content-encoding"]; encoding != "" && !strings.EqualFold(encoding, "identity") {
+		return mismatch
+	}
+	media, params, err := mime.ParseMediaType(contentType)
+	if err != nil || (media != "application/json" && media != "multipart/form-data") {
+		return mismatch
+	}
+
+	var reader io.Reader
+	if rawJSON != nil {
+		reader = bytes.NewReader(rawJSON)
+	} else {
+		switch v := body.(type) {
+		case *bytes.Buffer: // Multipart rebuilt by the OpenAI adaptor.
+			reader = bytes.NewReader(v.Bytes())
+		case common.ReplayableBody: // Stored passthrough body, including disk-backed uploads.
+			r, err := v.NewReader()
+			if err != nil {
+				return err
+			}
+			defer r.Close()
+			reader = r
+		default:
+			return mismatch
+		}
+	}
+
+	found := false
+	switch media {
+	case "application/json":
+		if rawJSON == nil {
+			rawJSON, err = io.ReadAll(reader)
+			if err != nil {
+				return err
+			}
+		}
+		if !ojson.ValidBytes(rawJSON) {
+			return mismatch
+		}
+		root := ojson.GetBytesNoCopy(rawJSON, "@this")
+		if !root.IsObject() {
+			return mismatch
+		}
+		root.ForEach(func(k, v ojson.Result) bool {
+			if !strings.EqualFold(k.Str, "model") {
+				return true
+			}
+			found = !found && k.Str == "model" && v.Type == ojson.String && v.Str == info.OriginModelName
+			return found
+		})
+	case "multipart/form-data":
+		parts := multipart.NewReader(reader, params["boundary"])
+		for {
+			part, err := parts.NextRawPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil || len(part.Header.Values("Content-Disposition")) != 1 || part.FormName() == "" {
+				return mismatch
+			}
+			if !strings.EqualFold(part.FormName(), "model") {
+				continue
+			}
+			if found || part.FormName() != "model" || part.FileName() != "" || part.Header.Get("Content-Transfer-Encoding") != "" {
+				return mismatch
+			}
+			value, err := io.ReadAll(io.LimitReader(part, int64(len(info.OriginModelName)+1)))
+			if err != nil || string(value) != info.OriginModelName {
+				return mismatch
+			}
+			found = true
+		}
+	}
+	if !found {
+		return mismatch
+	}
 	return nil
 }

@@ -429,7 +429,21 @@ it('passes the operation context to Passkey begin and completes with only its fl
 
 it('passes an enrollment operation through OAuth state creation', async () => {
   const post = vi.spyOn(api, 'post').mockResolvedValue({
-    data: { success: true, data: { flow_token: 'oauth-flow' } },
+    data: {
+      success: true,
+      data: {
+        flow_token: 'oauth-flow',
+        authorization_url: `https://github.com/login/oauth/authorize?${new URLSearchParams(
+          {
+            client_id: 'test-client',
+            state: 'oauth-flow',
+            code_challenge_method: 'S256',
+            code_challenge: 'A'.repeat(43),
+            redirect_uri: 'https://gateway.example.test/oauth/github',
+          }
+        )}`,
+      },
+    },
   })
   await expect(
     createOAuthFlow('github', 'verify', {

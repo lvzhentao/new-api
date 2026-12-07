@@ -15,8 +15,10 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -1565,6 +1567,154 @@ func TestSecurityEnrollmentOAuthQueriesReachHandlerWithoutLeakingToAccessLogs(t 
 	assert.Contains(t, output.String(), "/api/oauth/github")
 	assert.NotContains(t, output.String(), "private-code")
 	assert.NotContains(t, output.String(), "private-state")
+}
+
+func TestGitHubOAuthBrowserBindingAndPKCE(t *testing.T) {
+	setupSecurityEnrollmentTest(t)
+	const origin = "https://example.com"
+	previousAddress, previousEnabled, previousRegister := system_setting.ServerAddress, common.GitHubOAuthEnabled, common.RegisterEnabled
+	previousID, previousSecret := common.GitHubClientId, common.GitHubClientSecret
+	system_setting.ServerAddress, common.GitHubOAuthEnabled, common.RegisterEnabled = origin, true, true
+	common.GitHubClientId, common.GitHubClientSecret = "test-github-client", "test-github-secret"
+	t.Cleanup(func() {
+		system_setting.ServerAddress, common.GitHubOAuthEnabled, common.RegisterEnabled = previousAddress, previousEnabled, previousRegister
+		common.GitHubClientId, common.GitHubClientSecret = previousID, previousSecret
+	})
+	router := gin.New()
+	router.POST("/api/oauth/state", GenerateOAuthCode)
+	router.GET("/api/oauth/:provider", HandleOAuth)
+	start := func(t *testing.T) (*url.URL, *http.Cookie) {
+		t.Helper()
+		response := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, origin+"/api/oauth/state", strings.NewReader(`{"provider":"github","intent":"login"}`))
+		request.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(response, request)
+		var body securityEnrollmentResponse
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
+		require.True(t, body.Success, body.Message)
+		var data struct {
+			FlowToken        string `json:"flow_token"`
+			AuthorizationURL string `json:"authorization_url"`
+			ExpiresAt        int64  `json:"expires_at"`
+		}
+		require.NoError(t, common.Unmarshal(body.Data, &data))
+		require.NotEmpty(t, data.AuthorizationURL)
+		authorization, err := url.Parse(data.AuthorizationURL)
+		require.NoError(t, err)
+		assert.Equal(t, "https", authorization.Scheme)
+		assert.Equal(t, "github.com", authorization.Host)
+		assert.Equal(t, "/login/oauth/authorize", authorization.Path)
+		query := authorization.Query()
+		assert.NotEmpty(t, data.FlowToken)
+		assert.Positive(t, data.ExpiresAt)
+		assert.Equal(t, data.FlowToken, query.Get("state"))
+		assert.Equal(t, origin+"/oauth/github", query.Get("redirect_uri"))
+		assert.Equal(t, "S256", query.Get("code_challenge_method"))
+		assert.Len(t, query.Get("code_challenge"), 43)
+		assert.False(t, query.Has("code_verifier"))
+		assert.False(t, query.Has("client_secret"))
+		result := response.Result()
+		defer result.Body.Close()
+		for _, cookie := range result.Cookies() {
+			if cookie.Name != "__Host-newapi-github-oauth" {
+				continue
+			}
+			assert.NotEmpty(t, cookie.Value)
+			assert.Equal(t, "/", cookie.Path)
+			assert.Empty(t, cookie.Domain)
+			assert.True(t, cookie.Secure)
+			assert.True(t, cookie.HttpOnly)
+			assert.Equal(t, http.SameSiteLaxMode, cookie.SameSite)
+			return authorization, cookie
+		}
+		t.Fatal("missing GitHub OAuth browser binding cookie")
+		return nil, nil
+	}
+	authorization, browser := start(t)
+	query := authorization.Query()
+	assert.Equal(t, common.GitHubClientId, query.Get("client_id"))
+	_, otherBrowser := start(t)
+	require.NotEqual(t, browser.Value, otherBrowser.Value)
+	const code = "test-github-authorization-code"
+	const subject = "123456789"
+	var upstreamPaths []string
+	previousTransport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previousTransport })
+	http.DefaultTransport = emailHTTPTransport(func(request *http.Request) (*http.Response, error) {
+		upstreamPaths = append(upstreamPaths, request.URL.Path)
+		assert.Equal(t, "https", request.URL.Scheme)
+		var response string
+		switch request.URL.Host + request.URL.Path {
+		case "github.com/login/oauth/access_token":
+			assert.Equal(t, http.MethodPost, request.Method)
+			parameters := map[string]string{}
+			if strings.HasPrefix(request.Header.Get("Content-Type"), "application/json") {
+				require.NoError(t, common.DecodeJson(request.Body, &parameters))
+			} else {
+				require.NoError(t, request.ParseForm())
+				for name := range request.PostForm {
+					parameters[name] = request.PostForm.Get(name)
+				}
+			}
+			assert.Equal(t, code, parameters["code"])
+			assert.Equal(t, origin+"/oauth/github", parameters["redirect_uri"])
+			assert.NotEmpty(t, parameters["code_verifier"])
+			digest := sha256.Sum256([]byte(parameters["code_verifier"]))
+			assert.Equal(t, query.Get("code_challenge"), base64.RawURLEncoding.EncodeToString(digest[:]))
+			response = `{"access_token":"test-github-token","token_type":"bearer","scope":"user:email"}`
+		case "api.github.com/user":
+			assert.Equal(t, http.MethodGet, request.Method)
+			assert.Equal(t, "Bearer test-github-token", request.Header.Get("Authorization"))
+			response = `{"id":123456789,"login":"github-oauth-test","name":"GitHub OAuth Test"}`
+		default:
+			return nil, fmt.Errorf("unexpected GitHub OAuth endpoint %s", request.URL.Host+request.URL.Path)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(response))}, nil
+	})
+	callback := func(state string, cookie *http.Cookie) *httptest.ResponseRecorder {
+		response := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodGet, origin+"/api/oauth/github?"+url.Values{"state": {state}, "code": {code}}.Encode(), nil)
+		if cookie != nil {
+			request.AddCookie(cookie)
+		}
+		router.ServeHTTP(response, request)
+		return response
+	}
+	t.Run("without initiating browser cookie does not contact GitHub", func(t *testing.T) {
+		assert.Equal(t, http.StatusForbidden, callback(query.Get("state"), nil).Code)
+		assert.Equal(t, http.StatusForbidden, callback(query.Get("state"), otherBrowser).Code)
+		assert.Empty(t, upstreamPaths)
+	})
+	t.Run("expired state from initiating browser does not contact GitHub", func(t *testing.T) {
+		expiring, originalBrowser := start(t)
+		state := expiring.Query().Get("state")
+		flow, err := model.GetAuthFlow(state, model.AuthFlowMatch{Purpose: model.AuthFlowPurposeOAuth, Provider: "github"})
+		require.NoError(t, err)
+		require.NoError(t, model.DB.Model(flow).Update("expires_at", time.Now().Add(-time.Minute)).Error)
+		assert.Equal(t, http.StatusForbidden, callback(state, originalBrowser).Code)
+		assert.Empty(t, upstreamPaths)
+	})
+	t.Run("initiating browser registers once with the matching verifier", func(t *testing.T) {
+		state := query.Get("state")
+		response := callback(state, browser)
+		var body securityEnrollmentResponse
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
+		require.Equal(t, http.StatusOK, response.Code)
+		require.True(t, body.Success, body.Message)
+		var data struct {
+			AccessToken string `json:"access_token"`
+		}
+		require.NoError(t, common.Unmarshal(body.Data, &data))
+		identity, err := service.ParseAccessToken(data.AccessToken)
+		require.NoError(t, err)
+		var registered model.User
+		require.NoError(t, model.DB.Where("github_id = ?", subject).First(&registered).Error)
+		assert.Equal(t, registered.Id, identity.UserID)
+		assert.Equal(t, common.RoleCommonUser, registered.Role)
+		assert.Equal(t, "github-oauth-test", registered.Username)
+		assert.Equal(t, http.StatusForbidden, callback(state, browser).Code)
+		assert.Equal(t, []string{"/login/oauth/access_token", "/user"}, upstreamPaths)
+	})
 }
 
 func TestSecurityEnrollmentCustomOAuthUsesExistingBinding(t *testing.T) {

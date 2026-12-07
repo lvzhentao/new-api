@@ -98,6 +98,18 @@ Anthropic 的独立缓存计数语义不采用这一 OpenAI 图片拆分。
 文本/图片日志的 `cache_tokens` 继续保留上游缓存总量。Images 的 `output_tokens` 是图片输出，
 内置图片价格使用 `c`，无需上游额外报告 `output_tokens_details.image_tokens`。
 
+### 普通 Images 接口的分组 token 价格
+
+`billing_setting.image_group_expr` 以实际选中的分组名和客户端完整模型 ID 为键，仅覆盖普通 OpenAI Images 请求；不替换模型全局价格，不替换任务插件的按张表达式。未配置该组合时沿用原逻辑。分组倍率由既有钱包结算处理，不能再写进单价表达式。
+
+GPT Image 2 直接生成或编辑的基础表达式为 `tier("standard", p * 5 + img * 8 + c * 30)`。GPT Image 1.5 分别计文本与图片的输入、缓存和输出，使用 `tier("standard", p * 5 + cr * 1.25 + img * 8 + img_cr * 2 + c * 10 + img_o * 32)`。按请求级 token 总量计一次，不再乘图片张数。此规则不替代 Responses 主模型的图片工具定价。
+
+只用上游完整、可核对的用量结算。缺少必需的模态拆分、回包计数矛盾或流式结果不足以证明用量时，该请求结算为零，归还其预扣，而不是用张数、估算 token 或既有固定价补扣。正常返回图片不代表已取得可信用量。
+
+### 实时语音与上游时长
+
+精确 Realtime 结算中，`p/ai/img` 是各模态未命中输入，`cr/ai_cr/img_cr` 是对应模态缓存命中，`c/ao` 是文本和音频输出。只计算上游已确认的响应。按时间计费的 `duration_seconds`（转写）、`active_seconds/standby_seconds`（Live）为上游报告的秒数；系数为美元/百万秒。不使用客户端时间戳或连接时长代替用量。
+
 ### 旧定价转换
 
 旧倍率和旧按次模式仍可运行，管理界面标记为弃用，新建定价默认使用表达式。
@@ -168,6 +180,7 @@ OpenAI 已于 2026-05-12 下线 DALL·E 2/3；其校验、默认值和倍率保�
 | Function | Signature | Purpose |
 |----------|-----------|---------|
 | `tier` | `tier(name, value) → float64` | Records which pricing tier matched; must wrap the cost expression |
+| `input_audio_seconds` / `input_utf8_bytes` | Validated input PCM WAV seconds / final speech text UTF-8 bytes; audio endpoints only. Coefficients are USD per million seconds or bytes. |
 | `fixed` | `fixed(amount) → float64` | A USD price per request, used only as the complete price in `tier(name, fixed(amount))` |
 | `param` | `param(path) → any` | Reads a JSON path from the request body (uses ojson, gjson path syntax) |
 | `header` | `header(key) → string` | Reads a request header value |

@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"encoding/json"
 	"fmt"
 	"sync"
 
@@ -18,7 +19,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.NewAPIError, *dto.RealtimeUsage) {
+func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.NewAPIError, any) {
 	if info == nil || info.ClientWs == nil || info.TargetWs == nil {
 		return types.NewError(fmt.Errorf("invalid websocket connection"), types.ErrorCodeBadResponse), nil
 	}
@@ -32,6 +33,19 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	sendChan := make(chan []byte, 100)
 	receiveChan := make(chan []byte, 100)
 	errChan := make(chan error, 2)
+	notifyError := func(err error) {
+		select {
+		case errChan <- err:
+		default:
+		}
+	}
+
+	strict := service.IsMeteredRealtimeModel(info.GetOriginModelName()) || service.IsMeteredRealtimeModel(info.UpstreamModelName)
+	var meter service.RealtimeMeter
+	var readers sync.WaitGroup
+	if strict {
+		readers.Add(2)
+	}
 
 	usage := &dto.RealtimeUsage{}
 	localUsage := &dto.RealtimeUsage{}
@@ -71,9 +85,12 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	}
 
 	gopool.Go(func() {
+		if strict {
+			defer readers.Done()
+		}
 		defer func() {
 			if r := recover(); r != nil {
-				errChan <- fmt.Errorf("panic in client reader: %v", r)
+				notifyError(fmt.Errorf("panic in client reader: %v", r))
 			}
 		}()
 		for {
@@ -84,7 +101,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 				_, message, err := clientConn.ReadMessage()
 				if err != nil {
 					if !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
-						errChan <- fmt.Errorf("error reading from client: %v", err)
+						notifyError(fmt.Errorf("error reading from client: %v", err))
 					}
 					close(clientClosed)
 					return
@@ -93,7 +110,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 				realtimeEvent := &dto.RealtimeEvent{}
 				err = common.Unmarshal(message, realtimeEvent)
 				if err != nil {
-					errChan <- fmt.Errorf("error unmarshalling message: %v", err)
+					notifyError(fmt.Errorf("error unmarshalling message: %v", err))
 					return
 				}
 				if plugins != nil {
@@ -104,34 +121,48 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					if patched != nil {
 						message, realtimeEvent = patched, &dto.RealtimeEvent{}
 						if err = common.Unmarshal(message, realtimeEvent); err != nil {
-							errChan <- fmt.Errorf("error unmarshalling message: %v", err)
+							notifyError(fmt.Errorf("error unmarshalling message: %v", err))
 							return
 						}
 					}
 				}
 
-				if realtimeEvent.Type == dto.RealtimeEventTypeSessionUpdate {
-					if realtimeEvent.Session != nil {
-						if realtimeEvent.Session.Tools != nil {
-							info.RealtimeTools = realtimeEvent.Session.Tools
-						}
-					}
+				// A response.done is never a client command; an echoing upstream
+				// must not turn client-supplied usage into trusted accounting.
+				if strict && realtimeEvent.Type == dto.RealtimeEventTypeResponseDone {
+					continue
 				}
 
-				textToken, audioToken, err := service.CountTokenRealtime(info, *realtimeEvent, info.UpstreamModelName)
-				if err != nil {
-					errChan <- fmt.Errorf("error counting text token: %v", err)
+				// Check the final (possibly plugin-rewritten) configuration.
+				if err := verifyRealtimeModelConfig(realtimeEvent.Type, message, info.UpstreamModelName, strict, false); err != nil {
+					notifyError(err)
 					return
 				}
-				logger.LogInfo(c, common.LogText("type: %s, textToken: %d, audioToken: %d", realtimeEvent.Type, textToken, audioToken))
-				localUsage.TotalTokens += textToken + audioToken
-				localUsage.InputTokens += textToken + audioToken
-				localUsage.InputTokenDetails.TextTokens += textToken
-				localUsage.InputTokenDetails.AudioTokens += audioToken
+
+				if !strict {
+					if realtimeEvent.Type == dto.RealtimeEventTypeSessionUpdate {
+						if realtimeEvent.Session != nil {
+							if realtimeEvent.Session.Tools != nil {
+								info.RealtimeTools = realtimeEvent.Session.Tools
+							}
+						}
+					}
+
+					textToken, audioToken, err := service.CountTokenRealtime(info, *realtimeEvent, info.UpstreamModelName)
+					if err != nil {
+						notifyError(fmt.Errorf("error counting text token: %v", err))
+						return
+					}
+					logger.LogInfo(c, common.LogText("type: %s, textToken: %d, audioToken: %d", realtimeEvent.Type, textToken, audioToken))
+					localUsage.TotalTokens += textToken + audioToken
+					localUsage.InputTokens += textToken + audioToken
+					localUsage.InputTokenDetails.TextTokens += textToken
+					localUsage.InputTokenDetails.AudioTokens += audioToken
+				}
 
 				err = writeTarget(message)
 				if err != nil {
-					errChan <- fmt.Errorf("error writing to target: %v", err)
+					notifyError(fmt.Errorf("error writing to target: %v", err))
 					return
 				}
 
@@ -144,9 +175,12 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	})
 
 	gopool.Go(func() {
+		if strict {
+			defer readers.Done()
+		}
 		defer func() {
 			if r := recover(); r != nil {
-				errChan <- fmt.Errorf("panic in target reader: %v", r)
+				notifyError(fmt.Errorf("panic in target reader: %v", r))
 			}
 		}()
 		for {
@@ -157,7 +191,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 				_, message, err := targetConn.ReadMessage()
 				if err != nil {
 					if !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
-						errChan <- fmt.Errorf("error reading from target: %v", err)
+						notifyError(fmt.Errorf("error reading from target: %v", err))
 					}
 					close(targetClosed)
 					return
@@ -166,13 +200,28 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 				realtimeEvent := &dto.RealtimeEvent{}
 				err = common.Unmarshal(message, realtimeEvent)
 				if err != nil {
-					errChan <- fmt.Errorf("error unmarshalling message: %v", err)
+					notifyError(fmt.Errorf("error unmarshalling message: %v", err))
 					return
+				}
+
+				if strict {
+					if err := verifyRealtimeModelConfig(realtimeEvent.Type, message, info.UpstreamModelName, true, true); err != nil {
+						notifyError(err)
+						return
+					}
 				}
 
 				// quota is what a response.done was charged.
 				quota := 0
-				if realtimeEvent.Type == dto.RealtimeEventTypeResponseDone {
+				if strict {
+					if realtimeEvent.Type == dto.RealtimeEventTypeResponseDone {
+						quota, err = meter.Observe(info, message)
+						if err != nil {
+							notifyError(err)
+							return
+						}
+					}
+				} else if realtimeEvent.Type == dto.RealtimeEventTypeResponseDone {
 					realtimeUsage := realtimeEvent.Response.Usage
 					if realtimeUsage != nil {
 						usage.TotalTokens += realtimeUsage.TotalTokens
@@ -185,7 +234,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 						usage.OutputTokenDetails.TextTokens += realtimeUsage.OutputTokenDetails.TextTokens
 						quota, err = preConsumeUsage(c, info, usage, sumUsage)
 						if err != nil {
-							errChan <- fmt.Errorf("error consume usage: %v", err)
+							notifyError(fmt.Errorf("error consume usage: %v", err))
 							return
 						}
 						// 本次计费完成，清除
@@ -195,7 +244,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					} else {
 						textToken, audioToken, err := service.CountTokenRealtime(info, *realtimeEvent, info.UpstreamModelName)
 						if err != nil {
-							errChan <- fmt.Errorf("error counting text token: %v", err)
+							notifyError(fmt.Errorf("error counting text token: %v", err))
 							return
 						}
 						logger.LogInfo(c, common.LogText("type: %s, textToken: %d, audioToken: %d", realtimeEvent.Type, textToken, audioToken))
@@ -206,7 +255,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 						localUsage.InputTokenDetails.AudioTokens += audioToken
 						quota, err = preConsumeUsage(c, info, localUsage, sumUsage)
 						if err != nil {
-							errChan <- fmt.Errorf("error consume usage: %v", err)
+							notifyError(fmt.Errorf("error consume usage: %v", err))
 							return
 						}
 						// 本次计费完成，清除
@@ -227,7 +276,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 				} else {
 					textToken, audioToken, err := service.CountTokenRealtime(info, *realtimeEvent, info.UpstreamModelName)
 					if err != nil {
-						errChan <- fmt.Errorf("error counting text token: %v", err)
+						notifyError(fmt.Errorf("error counting text token: %v", err))
 						return
 					}
 					logger.LogInfo(c, common.LogText("type: %s, textToken: %d, audioToken: %d", realtimeEvent.Type, textToken, audioToken))
@@ -244,7 +293,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					}
 					plugins.ServerEvent(realtimeEvent.Type, message, responseUsage, quota)
 				} else if err = writeClient(message); err != nil {
-					errChan <- fmt.Errorf("error writing to client: %v", err)
+					notifyError(fmt.Errorf("error writing to client: %v", err))
 					return
 				}
 
@@ -263,6 +312,15 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 		//return service.OpenAIErrorWrapper(err, "realtime_error", http.StatusInternalServerError), nil
 		logger.LogError(c, common.LogText("realtime error: %s", err.Error()))
 	case <-c.Done():
+	}
+
+	if strict {
+		// No reader may add a turn after the session has been settled. Closing
+		// both connections unblocks reads/writes before joining the readers.
+		_ = clientConn.Close()
+		_ = targetConn.Close()
+		readers.Wait()
+		return nil, &meter
 	}
 
 	if usage.TotalTokens != 0 {
@@ -293,4 +351,55 @@ func preConsumeUsage(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.R
 	totalUsage.OutputTokenDetails.AudioTokens += usage.OutputTokenDetails.AudioTokens
 	// clear usage
 	return service.PreWssConsumeQuota(ctx, info, usage)
+}
+
+// verifyRealtimeModelConfig prevents a second paid model or a hosted prompt from
+// being attached to a session covered by a single fixed pricing snapshot.
+func verifyRealtimeModelConfig(kind string, raw []byte, model string, strict, upstream bool) error {
+	if strict && kind == "transcription_session.update" {
+		return fmt.Errorf("separate transcription sessions are not metered by this model")
+	}
+	if upstream {
+		if kind != dto.RealtimeEventTypeSessionCreated && kind != dto.RealtimeEventTypeSessionUpdated && kind != dto.RealtimeEventTypeResponseDone {
+			return nil
+		}
+	} else if kind != dto.RealtimeEventTypeSessionUpdate && kind != dto.RealtimeEventTypeResponseCreate {
+		return nil
+	}
+
+	type config struct {
+		Model              string           `json:"model"`
+		Type               string           `json:"type"`
+		Prompt             *json.RawMessage `json:"prompt"`
+		InputTranscription *json.RawMessage `json:"input_audio_transcription"`
+		Audio              struct {
+			Input struct {
+				Transcription *json.RawMessage `json:"transcription"`
+			} `json:"input"`
+		} `json:"audio"`
+	}
+	var frame struct {
+		Session  config `json:"session"`
+		Response config `json:"response"`
+	}
+	if err := common.Unmarshal(raw, &frame); err != nil {
+		return err
+	}
+	if strict && frame.Session.Type != "" && frame.Session.Type != "realtime" {
+		return fmt.Errorf("unsupported metered realtime session type")
+	}
+	for _, c := range []config{frame.Session, frame.Response} {
+		if strict && (c.Prompt != nil || c.InputTranscription != nil || c.Audio.Input.Transcription != nil) {
+			return fmt.Errorf("input transcription or a hosted prompt requires separate realtime metering")
+		}
+		if c.Model == "" || c.Model == model || !(strict || service.IsMeteredRealtimeModel(c.Model)) {
+			continue
+		}
+		// Known aliases may be echoed by the upstream as their official default snapshot.
+		if upstream && ((model == "gpt-realtime" && c.Model == "gpt-realtime-2025-08-28") || (model == "gpt-realtime-mini" && c.Model == "gpt-realtime-mini-2025-12-15")) {
+			continue
+		}
+		return fmt.Errorf("cannot change the model of a metered realtime session")
+	}
+	return nil
 }

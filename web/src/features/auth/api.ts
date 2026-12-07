@@ -163,12 +163,6 @@ export async function sendPasswordResetEmail(
 // OAuth
 // ----------------------------------------------------------------------------
 
-// Start GitHub OAuth flow
-export async function githubOAuthStart(clientId: string, state: string) {
-  const url = `https://github.com/login/oauth/authorize?client_id=${clientId}&state=${state}&scope=user:email`
-  window.open(url)
-}
-
 // Get OAuth state for CSRF protection
 export async function createOAuthAuthorization(
   provider: string,
@@ -196,6 +190,45 @@ export async function createOAuthAuthorization(
       skipErrorHandler: true,
     }
   )
+  if (res.data?.success && provider === 'github') {
+    const state = res.data.data?.flow_token
+    const authorizationUrl = res.data.data?.authorization_url
+    if (
+      typeof state === 'string' &&
+      state &&
+      typeof authorizationUrl === 'string'
+    ) {
+      try {
+        const url = new URL(authorizationUrl)
+        const params = url.searchParams
+        const redirect = new URL(params.get('redirect_uri') ?? '')
+        const requiredParams = [
+          'client_id',
+          'state',
+          'code_challenge_method',
+          'code_challenge',
+          'redirect_uri',
+        ]
+        if (
+          url.origin === 'https://github.com' &&
+          url.pathname === '/login/oauth/authorize' &&
+          !url.username &&
+          !url.password &&
+          requiredParams.every((key) => params.getAll(key).length === 1) &&
+          params.get('state') === state &&
+          params.get('code_challenge_method') === 'S256' &&
+          /^[A-Za-z0-9_-]{43}$/.test(params.get('code_challenge') ?? '') &&
+          redirect.protocol === 'https:' &&
+          redirect.href === `${redirect.origin}/oauth/github`
+        ) {
+          return { state, authorizationUrl }
+        }
+      } catch {
+        // 无效地址与缺失的 PKCE 参数都必须停止授权。
+      }
+    }
+    throw new AuthOperationError('Failed to initialize OAuth')
+  }
   if (res.data?.success) {
     if (typeof res.data.data === 'string') return { state: res.data.data }
     if (typeof res.data.data?.flow_token === 'string') {

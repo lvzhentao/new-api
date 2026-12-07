@@ -524,6 +524,15 @@ it('starts linked-account verification from the provider button without a separa
 
 it('verifies with the clicked provider when several linked accounts are available', async () => {
   const popup = stubOAuthPopup()
+  const authorizationUrl = `https://github.com/login/oauth/authorize?${new URLSearchParams(
+    {
+      client_id: 'test-client',
+      state: 'github-state',
+      code_challenge_method: 'S256',
+      code_challenge: 'A'.repeat(43),
+      redirect_uri: 'https://gateway.example.test/oauth/github',
+    }
+  )}`
   vi.spyOn(api, 'get').mockImplementation((url) =>
     url === '/api/verify/methods'
       ? Promise.resolve({
@@ -545,7 +554,7 @@ it('verifies with the clicked provider when several linked accounts are availabl
       success: true,
       data: {
         flow_token: 'github-state',
-        authorization_url: 'https://github.com/login/oauth/authorize?s=1',
+        authorization_url: authorizationUrl,
       },
     },
   })
@@ -556,9 +565,7 @@ it('verifies with the clicked provider when several linked accounts are availabl
     await screen.findByRole('button', { name: 'Continue with GitHub' })
   )
   await waitFor(() =>
-    expect(popup.location.replace).toHaveBeenCalledWith(
-      'https://github.com/login/oauth/authorize?s=1'
-    )
+    expect(popup.location.replace).toHaveBeenCalledWith(authorizationUrl)
   )
   expect(post).toHaveBeenCalledExactlyOnceWith(
     '/api/oauth/state',

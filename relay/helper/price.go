@@ -6,15 +6,18 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -62,6 +65,43 @@ func HandleGroupRatio(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) hostty
 	return groupRatioInfo
 }
 
+// Use the client model, never a channel alias or a normalized billing name.
+func selectedImageGroupExpr(c *gin.Context, info *relaycommon.RelayInfo) (string, bool, error) {
+	expression, found := billing_setting.GetImageGroupExpr(info.UsingGroup, info.OriginModelName)
+	if !found {
+		// An explicitly pinned channel can bypass normal auto-group selection.
+		// Without a resolved group we cannot choose between a token and legacy rate.
+		if (info.UsingGroup == "auto" || info.UsingGroup == "" && info.TokenGroup == "auto") && billing_setting.HasImageGroupExprForModel(info.OriginModelName) {
+			for _, group := range service.GetRequestAutoGroups(c, info.UserGroup) {
+				if _, covered := billing_setting.GetImageGroupExpr(group, info.OriginModelName); covered {
+					return "", false, errors.New("image pricing requires a resolved billing group")
+				}
+			}
+		}
+		return "", false, nil
+	}
+	if info.RelayFormat != types.RelayFormatOpenAIImage || (info.RelayMode != relayconstant.RelayModeImagesGenerations && info.RelayMode != relayconstant.RelayModeImagesEdits) {
+		return "", false, errors.New("group image token pricing requires the Images generations or edits endpoint")
+	}
+	if common.GetContextKeyInt(c, constant.ContextKeyChannelType) != constant.ChannelTypeOpenAI {
+		return "", false, errors.New("group image token pricing requires an ordinary OpenAI channel")
+	}
+	return expression, true, nil
+}
+
+// Switching a legacy reservation to a group token contract (or the reverse)
+// is not a group-ratio update. Stop before sending; the caller refunds it.
+func ValidateImageGroupBillingAttempt(c *gin.Context, info *relaycommon.RelayInfo) error {
+	expr, found, err := selectedImageGroupExpr(c, info)
+	if err != nil {
+		return err
+	}
+	if found != info.StrictImageTokenBilling || found && (info.TieredBillingSnapshot == nil || expr != info.TieredBillingSnapshot.ExprString) {
+		return errors.New("selected channel crosses the reserved image pricing boundary")
+	}
+	return nil
+}
+
 func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens int, meta *types.TokenCountMeta) (hosttypes.PriceData, error) {
 	if info != nil {
 		if matched := resolveBillingModelName(info.GetOriginModelName()); matched != "" && matched != info.OriginModelName {
@@ -69,13 +109,29 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 		}
 	}
 	billingModelName := info.GetBillingModelName()
+	if voiceMeter(billingModelName) != "" {
+		info.ForcePreConsume = true
+	}
+	if voiceMeter(billingModelName) != "" && (billing_setting.GetBillingMode(billingModelName) != billing_setting.BillingModeTieredExpr || billingModelName != info.OriginModelName) {
+		return hosttypes.PriceData{}, errors.New("voice model requires exact metered pricing")
+	}
 	modelPrice, usePrice := ratio_setting.GetModelPrice(billingModelName, false)
 
 	groupRatioInfo := HandleGroupRatio(c, info)
 
-	// Check if this model uses tiered_expr billing
+	expr, imageGroup, err := selectedImageGroupExpr(c, info)
+	if err != nil {
+		return hosttypes.PriceData{}, err
+	}
+	if imageGroup {
+		return modelPriceHelperTiered(c, info, info.OriginModelName, expr, promptTokens, groupRatioInfo, true)
+	}
 	if billing_setting.GetBillingMode(billingModelName) == billing_setting.BillingModeTieredExpr {
-		return modelPriceHelperTiered(c, info, billingModelName, promptTokens, groupRatioInfo)
+		expr, ok := billing_setting.GetBillingExpr(billingModelName)
+		if !ok {
+			return hosttypes.PriceData{}, fmt.Errorf("model %s is configured as tiered_expr but has no billing expression", billingModelName)
+		}
+		return modelPriceHelperTiered(c, info, billingModelName, expr, promptTokens, groupRatioInfo, false)
 	}
 
 	var preConsumedQuota int
@@ -341,19 +397,19 @@ func resolveBillingModelName(origin string) string {
 	return matched
 }
 
-func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billingModelName string, promptTokens int, groupRatioInfo hosttypes.GroupRatioInfo) (hosttypes.PriceData, error) {
-	exprStr, ok := billing_setting.GetBillingExpr(billingModelName)
-	if !ok {
-		return hosttypes.PriceData{}, fmt.Errorf("model %s is configured as tiered_expr but has no billing expression", billingModelName)
-	}
+func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billingModelName, exprStr string, promptTokens int, groupRatioInfo hosttypes.GroupRatioInfo, imageGroup bool) (hosttypes.PriceData, error) {
 	exprHash := billingexpr.ExprHashString(exprStr)
 	usedVars := billingexpr.UsedVarsByHash(exprStr, exprHash)
+	meter := voiceMeter(billingModelName)
+	if err := validateVoicePricing(c, info, meter, usedVars); err != nil {
+		return hosttypes.PriceData{}, err
+	}
 	if usedVars["u"] {
 		return hosttypes.PriceData{}, errors.New(i18n.T(c, i18n.MsgRelayTaskUsagePriceUnsupported, map[string]any{"Model": billingModelName}))
 	}
 	fixedPricing := billingexpr.UsesFixedPricingByHash(exprStr, exprHash)
 	value, _ := c.Get(jsplugin.ContextKeyRelayEndpoint)
-	if endpoint, ok := value.(jsplugin.PinnedEndpoint); ok && !fixedPricing {
+	if endpoint, ok := value.(jsplugin.PinnedEndpoint); ok && !fixedPricing && !imageGroup {
 		for _, candidate := range endpoint.Candidates {
 			pluginKey := candidate.Plugin.Meta.Key
 			if _, overridden := billing_setting.GetPluginBillingExpr(pluginKey, endpoint.Model); overridden {
@@ -390,6 +446,41 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
 	if err != nil {
 		return hosttypes.PriceData{}, err
 	}
+	if usedVars["input_audio_seconds"] || usedVars["input_utf8_bytes"] {
+		audio, ok := info.Request.(*dto.AudioRequest)
+		if !ok || info.RelayFormat != types.RelayFormatOpenAIAudio {
+			return hosttypes.PriceData{}, errors.New("metered audio model requires an audio endpoint")
+		}
+		if usedVars["input_audio_seconds"] {
+			if info.RelayMode != relayconstant.RelayModeAudioTranscription {
+				return hosttypes.PriceData{}, errors.New("audio duration requires transcription")
+			}
+			form, err := common.ParseMultipartFormReusable(c)
+			if err != nil {
+				return hosttypes.PriceData{}, err
+			}
+			defer form.RemoveAll()
+			files := form.File["file"]
+			if len(files) == 0 {
+				return hosttypes.PriceData{}, errors.New("missing audio file")
+			}
+			f, err := files[0].Open()
+			if err != nil {
+				return hosttypes.PriceData{}, err
+			}
+			defer f.Close()
+			requestInput.InputAudioSeconds, err = PCMAudioSeconds(f, files[0].Size)
+			if err != nil {
+				return hosttypes.PriceData{}, err
+			}
+		}
+		if usedVars["input_utf8_bytes"] {
+			if info.RelayMode != relayconstant.RelayModeAudioSpeech {
+				return hosttypes.PriceData{}, errors.New("text byte metering requires speech synthesis")
+			}
+			requestInput.InputUTF8Bytes = len(audio.Input)
+		}
+	}
 	if usedVars["image_count"] {
 		requestInput, err = ResolveImageBillingRequestInput(c, info, requestInput)
 		if err != nil {
@@ -397,11 +488,7 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
 		}
 	}
 
-	rawCost, trace, err := billingexpr.RunExprByHashWithRequest(exprStr, exprHash, billingexpr.TokenParams{
-		P:   float64(promptTokens),
-		C:   0,
-		Len: float64(promptTokens),
-	}, requestInput)
+	rawCost, trace, err := billingexpr.RunExprByHashWithRequest(exprStr, exprHash, voiceReservation(meter, promptTokens), requestInput)
 	if err != nil {
 		return hosttypes.PriceData{}, fmt.Errorf("model %s tiered expr run failed: %w", billingModelName, err)
 	}
@@ -444,6 +531,7 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
 		QuotaPerUnit:              common.QuotaPerUnit,
 		ExprVersion:               billingexpr.ExprVersion(exprStr),
 	}
+	info.StrictImageTokenBilling = imageGroup
 	info.TieredBillingSnapshot = snapshot
 	info.BillingRequestInput = &requestInput
 

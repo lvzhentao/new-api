@@ -20,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel/ai360"
 	"github.com/QuantumNous/new-api/relay/channel/lingyiwanwu"
 	"github.com/QuantumNous/new-api/relay/channel/openrouter"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 
 	//"github.com/QuantumNous/new-api/relay/channel/minimax"
@@ -452,11 +453,20 @@ func (a *Adaptor) ConvertEmbeddingRequest(c *gin.Context, info *relaycommon.Rela
 }
 
 func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.AudioRequest) (io.Reader, error) {
+	in := info.BillingRequestInput
 	a.ResponseFormat = request.ResponseFormat
 	if info.RelayMode == relayconstant.RelayModeAudioSpeech {
 		jsonData, err := common.Marshal(request)
 		if err != nil {
 			return nil, fmt.Errorf("error marshalling object: %w", err)
+		}
+		if in != nil && in.InputUTF8Bytes > 0 {
+			var sent struct {
+				Input string `json:"input"`
+			}
+			if err := common.Unmarshal(jsonData, &sent); err != nil || len(sent.Input) != in.InputUTF8Bytes {
+				return nil, errors.New("outbound speech text differs from reserved byte count")
+			}
 		}
 		return bytes.NewReader(jsonData), nil
 	} else {
@@ -470,6 +480,13 @@ func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInf
 			return nil, fmt.Errorf("error parsing multipart form: %w", err2)
 		}
 
+		defer formData.RemoveAll()
+		if info.GetBillingModelName() == "gpt-transcribe" {
+			formats := formData.Value["response_format"]
+			if len(formats) > 1 || len(formats) == 1 && formats[0] != "json" {
+				return nil, errors.New("gpt-transcribe requires JSON transcription output with upstream duration usage")
+			}
+		}
 		// 打印类似 curl 命令格式的信息
 		logger.LogDebug(c.Request.Context(), "--form 'model=\"%s\"'", request.Model)
 
@@ -501,16 +518,27 @@ func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInf
 		}
 		defer file.Close()
 
+		if in != nil && in.InputAudioSeconds > 0 {
+			seconds, err := helper.PCMAudioSeconds(file, fileHeader.Size)
+			if err != nil || seconds != in.InputAudioSeconds {
+				return nil, errors.New("outbound audio differs from reserved duration")
+			}
+			if _, err = file.Seek(0, io.SeekStart); err != nil {
+				return nil, err
+			}
+		}
 		part, err := writer.CreateFormFile("file", fileHeader.Filename)
 		if err != nil {
 			return nil, errors.New("create form file failed")
 		}
-		if _, err := io.Copy(part, file); err != nil {
+		if copied, err := io.Copy(part, file); err != nil || (in != nil && in.InputAudioSeconds > 0 && copied != fileHeader.Size) {
 			return nil, errors.New("copy file failed")
 		}
 
 		// 关闭 multipart 编写器以设置分界线
-		writer.Close()
+		if err := writer.Close(); err != nil {
+			return nil, err
+		}
 		c.Request.Header.Set("Content-Type", writer.FormDataContentType())
 		logger.LogDebug(c.Request.Context(), "--header 'Content-Type: %s'", writer.FormDataContentType())
 		return &requestBody, nil

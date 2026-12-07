@@ -6,7 +6,10 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -33,6 +36,19 @@ func AudioHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		return types.NewError(err, types.ErrorCodeChannelModelMappedError, types.ErrOptionWithSkipRetry())
 	}
 
+	strictTranscription := info.GetBillingModelName() == "gpt-transcribe"
+	if strictTranscription && (info.RelayMode != relayconstant.RelayModeAudioTranscription ||
+		info.ChannelType != constant.ChannelTypeOpenAI || info.ApiType != constant.APITypeOpenAI ||
+		request.Model != "gpt-transcribe" || info.UpstreamModelName != "gpt-transcribe" ||
+		len(info.ParamOverride) > 0 || len(info.RequestPluginSteps) > 0) {
+		return types.NewErrorWithStatusCode(errors.New("gpt-transcribe requires an unmodified OpenAI file transcription route"), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+
+	in := info.BillingRequestInput
+	metered := in != nil && (in.InputUTF8Bytes > 0 || in.InputAudioSeconds > 0)
+	if metered && info.ChannelType != constant.ChannelTypeOpenAI {
+		return types.NewErrorWithStatusCode(errors.New("audio billing requires an OpenAI-compatible audio channel"), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
 	adaptor := GetAdaptor(info.ApiType)
 	if adaptor == nil {
 		return types.NewError(fmt.Errorf("invalid api type: %d", info.ApiType), types.ErrorCodeInvalidApiType, types.ErrOptionWithSkipRetry())
@@ -67,7 +83,19 @@ func AudioHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 		return newAPIError
 	}
-	if usage.(*dto.Usage).CompletionTokenDetails.AudioTokens > 0 || usage.(*dto.Usage).PromptTokensDetails.AudioTokens > 0 {
+	if strictTranscription {
+		params := billingexpr.TokenParams{}
+		seconds := info.UpstreamTranscriptionSeconds
+		if seconds != nil {
+			params.DurationSeconds = *seconds
+		}
+		if err := service.SettleVoiceDuration(c, info, params, seconds != nil); err != nil {
+			return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+		}
+		return nil
+	}
+
+	if metered || usage.(*dto.Usage).CompletionTokenDetails.AudioTokens > 0 || usage.(*dto.Usage).PromptTokensDetails.AudioTokens > 0 {
 		service.PostAudioConsumeQuota(c, info, usage.(*dto.Usage), nil)
 	} else {
 		service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)

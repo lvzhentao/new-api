@@ -368,6 +368,11 @@ func UpdateOption(c *gin.Context) {
 				return
 			}
 		}
+	case billing_setting.ImageGroupExprOption:
+		if _, err := billing_setting.ParseImageGroupPrices([]byte(option.Value.(string))); err != nil {
+			common.ApiError(c, err)
+			return
+		}
 	case billing_setting.PluginBillingExprOption:
 		var expressions map[string]string
 		if err = common.UnmarshalJsonStr(option.Value.(string), &expressions); err != nil || expressions == nil {

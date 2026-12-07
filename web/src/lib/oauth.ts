@@ -37,13 +37,6 @@ export function indexCustomOAuthBindings(
 }
 
 /**
- * Build GitHub OAuth URL
- */
-export function buildGitHubOAuthUrl(clientId: string, state: string): string {
-  return `https://github.com/login/oauth/authorize?client_id=${clientId}&state=${state}&scope=user:email`
-}
-
-/**
  * Build Discord OAuth URL
  */
 export function buildDiscordOAuthUrl(clientId: string, state: string): string {
@@ -90,9 +83,7 @@ export function buildOAuthAuthorizationUrl(
 ): string {
   switch (provider) {
     case 'github':
-      if (status.github_client_id) {
-        return buildGitHubOAuthUrl(status.github_client_id, state)
-      }
+      // GitHub 必须使用服务端绑定 PKCE 的地址。
       break
     case 'discord':
       if (status.discord_client_id) {

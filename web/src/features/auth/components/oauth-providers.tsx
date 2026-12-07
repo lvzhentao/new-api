@@ -71,6 +71,20 @@ export function OAuthProviders({
   } = useOAuthLogin(status, redirectTo)
 
   const providerButtons: ProviderButton[] = []
+  let githubAvailable = false
+  if (
+    status?.github_oauth &&
+    typeof status.server_address === 'string' &&
+    typeof window !== 'undefined'
+  ) {
+    try {
+      const site = new URL(status.server_address)
+      githubAvailable =
+        site.protocol === 'https:' && site.origin === window.location.origin
+    } catch {
+      // 无有效正式站点地址时不显示 GitHub 入口。
+    }
+  }
 
   if (status?.wechat_login && onWeChatLogin) {
     providerButtons.push({
@@ -82,7 +96,7 @@ export function OAuthProviders({
     })
   }
 
-  if (status?.github_oauth) {
+  if (githubAvailable) {
     providerButtons.push({
       key: 'github',
       label: githubButtonText || t('Continue with GitHub'),

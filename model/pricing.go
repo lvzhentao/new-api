@@ -27,6 +27,8 @@ type PricingPluginVariant struct {
 }
 
 type Pricing struct {
+	ImageGroupExpr         map[string]string                    `json:"image_group_expr,omitempty"`
+	HasTaskPlugin          bool                                 `json:"-"`
 	BillingPluginVariants  []PricingPluginVariant               `json:"billing_plugin_variants,omitempty"`
 	ModelName              string                               `json:"model_name"`
 	Description            string                               `json:"description,omitempty"`
@@ -257,6 +259,8 @@ func updatePricing() {
 	// Models an ordinary channel serves: neither a task plugin channel nor a
 	// legacy channel type that one of the model's plugins claims.
 	ordinaryChannelModels := make(map[string]bool)
+	imageGroupPrices := make(map[string]map[string]string)
+	taskChannelModels := make(map[string]bool)
 
 	for _, ability := range enableAbilities {
 		groups, ok := modelGroupsMap[ability.Model]
@@ -265,7 +269,12 @@ func updatePricing() {
 			modelGroupsMap[ability.Model] = groups
 		}
 		groups.Add(ability.Group)
-		if ability.ChannelType == constant.ChannelTypeTaskPlugin || ordinaryChannelModels[ability.Model] {
+		if ability.ChannelType == constant.ChannelTypeTaskPlugin {
+			taskChannelModels[ability.Model] = true
+			continue
+		}
+		expr, groupPrice := billing_setting.GetImageGroupExpr(ability.Group, ability.Model)
+		if ordinaryChannelModels[ability.Model] && !groupPrice {
 			continue
 		}
 		claimed := slices.ContainsFunc(pluginGeneration.PluginsByModel(ability.Model), func(plugin *jsplugin.LoadedPlugin) bool {
@@ -273,6 +282,12 @@ func updatePricing() {
 		})
 		if !claimed {
 			ordinaryChannelModels[ability.Model] = true
+			if groupPrice {
+				if imageGroupPrices[ability.Model] == nil {
+					imageGroupPrices[ability.Model] = make(map[string]string)
+				}
+				imageGroupPrices[ability.Model][ability.Group] = expr
+			}
 		}
 	}
 
@@ -366,6 +381,7 @@ func updatePricing() {
 		pricing := Pricing{
 			ModelName:              model,
 			EnableGroup:            groups.Items(),
+			ImageGroupExpr:         imageGroupPrices[model],
 			SupportedEndpointTypes: modelSupportEndpointTypes[model],
 		}
 
@@ -428,6 +444,7 @@ func updatePricing() {
 				usageModel = target.Declared
 			}
 		}
+		pricing.HasTaskPlugin = taskChannelModels[model] || (ok && plugin != nil)
 		if ok && plugin != nil {
 			usageSchema, usageExamples := plugin.Meta.UsageForModel(usageModel)
 			pricing.BillingUsageSchema = jsplugin.CloneUsageSchema(usageSchema)

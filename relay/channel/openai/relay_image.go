@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -30,8 +31,7 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
 
-	var usageResp dto.SimpleResponse
-	err = common.Unmarshal(responseBody, &usageResp)
+	usageResp, err := decodeOpenAIImageResponse(info, responseBody)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
@@ -43,11 +43,44 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 	info.UpdateImageCount(openaiImageResponseCount(responseBody))
 
 	// 写入新的 response body
-	service.IOCopyBytesGracefully(c, resp, responseBody)
-
-	normalizeOpenAIUsage(&usageResp.Usage)
-	applyUsagePostProcessing(info, &usageResp.Usage, responseBody)
+	if info.StrictImageTokenBilling {
+		writeErr := service.WriteResponseBytes(c, resp, responseBody)
+		flushErr := helper.FlushWriter(c)
+		if writeErr != nil || flushErr != nil || c.Request.Context().Err() != nil {
+			info.StrictImageUsage, info.StrictImageUsageFailure = nil, "image_delivery_interrupted"
+		}
+	} else {
+		service.IOCopyBytesGracefully(c, resp, responseBody)
+		normalizeOpenAIUsage(&usageResp.Usage)
+		applyUsagePostProcessing(info, &usageResp.Usage, responseBody)
+	}
 	return &usageResp.Usage, nil
+}
+
+// Parse only the error envelope on strict routes: even malformed upstream usage
+// must not cause a valid image to be retried or withheld from the client.
+func decodeOpenAIImageResponse(info *relaycommon.RelayInfo, raw []byte) (dto.SimpleResponse, error) {
+	var response dto.SimpleResponse
+	if !info.StrictImageTokenBilling {
+		err := common.Unmarshal(raw, &response)
+		return response, err
+	}
+	var envelope struct {
+		Error any `json:"error"`
+	}
+	err := common.Unmarshal(raw, &envelope)
+	response.Error = envelope.Error
+	if err != nil {
+		return response, err
+	}
+	info.StrictImageUsage, info.StrictImageUsageFailure = strictOpenAIImageUsage(raw, info.OriginModelName)
+	if n := openaiImageResponseCount(raw); n <= 0 || n > dto.MaxImageN {
+		info.StrictImageUsage, info.StrictImageUsageFailure = nil, "invalid_image_payload_count"
+	}
+	if info.StrictImageUsage != nil {
+		response.Usage = *info.StrictImageUsage
+	}
+	return response, nil
 }
 
 // openaiImageResponseCount counts billable images in an OpenAI-format image
@@ -141,6 +174,8 @@ func OpenaiImageStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp 
 	usage := &dto.Usage{}
 	var lastStreamData []byte
 	var completedImages int64
+	var finalUsage *dto.Usage
+	var failure string
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		raw := common.StringToByteSlice(data)
@@ -154,7 +189,32 @@ func OpenaiImageStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp 
 			Type  string    `json:"type"`
 			Usage dto.Usage `json:"usage"`
 		}
-		if err := common.Unmarshal(raw, &chunk); err == nil {
+		if info.StrictImageTokenBilling {
+			// The Images SSE contract has no request-wide usage marker for
+			// multiple completions. Neither the last event nor their sum is safe.
+			event := imageFields(ojson.GetBytesNoCopy(raw, "@this"))
+			typ := event["type"].String()
+			mode := "image_generation"
+			if info.RelayMode == relayconstant.RelayModeImagesEdits {
+				mode = "image_edit"
+			}
+			switch {
+			case event == nil || !json.Valid(raw):
+				failure = "invalid_image_stream_event"
+			case typ == mode+".completed":
+				completedImages++
+				image := ojson.GetBytesNoCopy(raw, "@this")
+				if completedImages != 1 || info.RequestedImageCount() != 1 {
+					failure = "ambiguous_multi_image_stream"
+				} else if !openaiImageDataHasField(image, "url") && !openaiImageDataHasField(image, "b64_json") {
+					failure = "missing_completed_image"
+				} else if failure == "" {
+					finalUsage, failure = strictOpenAIImageUsage(raw, info.OriginModelName)
+				}
+			case typ != mode+".partial_image" || completedImages > 0 || event["usage"].Raw != "":
+				failure = "unexpected_image_stream_event"
+			}
+		} else if err := common.Unmarshal(raw, &chunk); err == nil {
 			normalizeOpenAIUsage(&chunk.Usage)
 			if service.ValidUsage(&chunk.Usage) {
 				usage = &chunk.Usage
@@ -171,10 +231,26 @@ func OpenaiImageStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp 
 	// StreamScannerHandler consumes the upstream [DONE]; re-emit it so the
 	// client still receives a terminal data: [DONE].
 	if info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonDone {
-		helper.Done(c)
+		if err := writeOpenaiImageStreamDone(c); err != nil {
+			failure = "image_delivery_interrupted"
+		}
 	}
 
-	applyUsagePostProcessing(info, usage, lastStreamData)
+	if info.StrictImageTokenBilling {
+		if info.StreamStatus == nil || info.StreamStatus.HasErrors() || c.Request.Context().Err() != nil ||
+			(info.StreamStatus.EndReason != relaycommon.StreamEndReasonDone && info.StreamStatus.EndReason != relaycommon.StreamEndReasonEOF) {
+			failure = "image_stream_interrupted"
+		} else if failure == "" && finalUsage == nil {
+			failure = "missing_completed_image_usage"
+		}
+		info.StrictImageUsage, info.StrictImageUsageFailure = nil, failure
+		if failure == "" {
+			info.StrictImageUsage = finalUsage
+			usage = finalUsage
+		}
+	} else {
+		applyUsagePostProcessing(info, usage, lastStreamData)
+	}
 	// Only trust completedImages when upstream finished the stream (done/eof).
 	// On client-side aborts (client_gone, or handler_stop from a failed client
 	// write) the counter undercounts what upstream actually generated and
@@ -267,15 +343,18 @@ func openaiImageJSONAsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo,
 	// Only decode usage/error. Do not Unmarshal data[] into dto.ImageResponse —
 	// b64_json values are large and would be copied into Go strings then
 	// re-marshaled for each SSE event.
-	var usageResp dto.SimpleResponse
-	if err := common.Unmarshal(responseBody, &usageResp); err != nil {
+	usageResp, err := decodeOpenAIImageResponse(info, responseBody)
+	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
 	if oaiError := usageResp.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
 	}
-	normalizeOpenAIUsage(&usageResp.Usage)
-	applyUsagePostProcessing(info, &usageResp.Usage, responseBody)
+
+	if !info.StrictImageTokenBilling {
+		normalizeOpenAIUsage(&usageResp.Usage)
+		applyUsagePostProcessing(info, &usageResp.Usage, responseBody)
+	}
 
 	info.UpdateImageCount(openaiImageResponseCount(responseBody))
 
@@ -292,7 +371,11 @@ func openaiImageJSONAsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo,
 
 	validUsage := service.ValidUsage(&usageResp.Usage)
 	var usageJSON []byte
-	if validUsage {
+	if info.StrictImageTokenBilling {
+		// Preserve the original wire shape, including explicit zero values.
+		usageJSON = []byte(ojson.GetBytesNoCopy(responseBody, "usage").Raw)
+		validUsage = info.StrictImageUsage != nil
+	} else if validUsage {
 		usageJSON, err = common.Marshal(usageResp.Usage)
 		if err != nil {
 			return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
@@ -305,15 +388,26 @@ func openaiImageJSONAsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo,
 	// without copying. Entries without url or b64_json carry no image and are
 	// not forwarded.
 	emitted := 0
-	for _, image := range ojson.GetBytesNoCopy(responseBody, "data").Array() {
+	images := ojson.GetBytesNoCopy(responseBody, "data").Array()
+	last := len(images) - 1
+	if info.StrictImageTokenBilling {
+		for last >= 0 && !openaiImageDataHasField(images[last], "url") && !openaiImageDataHasField(images[last], "b64_json") {
+			last--
+		}
+	}
+	completedType := "image_generation.completed"
+	if info.StrictImageTokenBilling && info.RelayMode == relayconstant.RelayModeImagesEdits {
+		completedType = "image_edit.completed"
+	}
+	for index, image := range images {
 		if !openaiImageDataHasField(image, "url") && !openaiImageDataHasField(image, "b64_json") {
 			continue
 		}
-		payload := ojson.NewDocString(`{"type":"image_generation.completed"}`)
+		payload := ojson.NewDocString(`{"type":"` + completedType + `"}`)
 		if err := payload.Set("created_at", created); err != nil {
 			return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 		}
-		if validUsage {
+		if validUsage && (!info.StrictImageTokenBilling || index == last) {
 			if err := payload.SetRawBytes("usage", usageJSON); err != nil {
 				return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 			}
@@ -329,7 +423,10 @@ func openaiImageJSONAsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo,
 				return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 			}
 		}
-		if writeErr := helper.ResponseChunkData(c, dto.ResponsesStreamResponse{Type: "image_generation.completed"}, payload.String()); writeErr != nil {
+		if writeErr := helper.ResponseChunkData(c, dto.ResponsesStreamResponse{Type: completedType}, payload.String()); writeErr != nil {
+			if info.StrictImageTokenBilling {
+				info.StrictImageUsage, info.StrictImageUsageFailure = nil, "image_delivery_interrupted"
+			}
 			if info != nil && info.StreamStatus != nil {
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, writeErr)
 			}
@@ -338,6 +435,9 @@ func openaiImageJSONAsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo,
 		emitted++
 	}
 	if err := writeOpenaiImageStreamDone(c); err != nil {
+		if info.StrictImageTokenBilling {
+			info.StrictImageUsage, info.StrictImageUsageFailure = nil, "image_delivery_interrupted"
+		}
 		if info != nil && info.StreamStatus != nil {
 			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
 		}

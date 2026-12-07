@@ -3,18 +3,84 @@ package oauth
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
+	"golang.org/x/oauth2"
 )
+
+const (
+	GitHubOAuthFlowContextKey = "github_oauth_flow"
+	GitHubOAuthCookieName     = "__Host-newapi-github-oauth"
+)
+
+// GitHubOAuthFlow keeps the verifier and browser-binding digest server-side.
+type GitHubOAuthFlow struct {
+	ClientID    string `json:"client_id"`
+	RedirectURI string `json:"redirect_uri"`
+	Verifier    string `json:"code_verifier"`
+	BrowserHash string `json:"browser_hash"`
+}
+
+func githubCallbackURL(host string) *url.URL {
+	u, err := url.Parse(strings.TrimSpace(system_setting.ServerAddress))
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+		!strings.EqualFold(u.Host, host) || (u.Path != "" && u.Path != "/") ||
+		u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil
+	}
+	u.Path = "/oauth/github"
+	return u
+}
+
+func NewGitHubOAuthFlow(host, origin, binding string) (*GitHubOAuthFlow, string) {
+	redirect := githubCallbackURL(host)
+	id := strings.TrimSpace(common.GitHubClientId)
+	if redirect == nil || id == "" || strings.TrimSpace(common.GitHubClientSecret) == "" ||
+		(origin != "" && origin != "https://"+redirect.Host) {
+		return nil, ""
+	}
+	// 保留当前浏览器绑定，避免重新开始一笔授权使同一浏览器的其他授权失效。
+	if decoded, err := base64.RawURLEncoding.DecodeString(binding); err != nil || len(decoded) != 32 {
+		binding = oauth2.GenerateVerifier()
+	}
+	return &GitHubOAuthFlow{
+		ClientID: id, RedirectURI: redirect.String(), Verifier: oauth2.GenerateVerifier(),
+		BrowserHash: oauth2.S256ChallengeFromVerifier(binding),
+	}, binding
+}
+
+func (flow *GitHubOAuthFlow) AuthorizationURL(state string) string {
+	values := url.Values{
+		"client_id":             {flow.ClientID},
+		"redirect_uri":          {flow.RedirectURI},
+		"scope":                 {"user:email"},
+		"state":                 {state},
+		"code_challenge":        {oauth2.S256ChallengeFromVerifier(flow.Verifier)},
+		"code_challenge_method": {"S256"},
+	}
+	return "https://github.com/login/oauth/authorize?" + values.Encode()
+}
+
+func (flow *GitHubOAuthFlow) MatchesBrowser(host, binding string) bool {
+	redirect := githubCallbackURL(host)
+	return flow != nil && redirect != nil && flow.RedirectURI == redirect.String() &&
+		flow.ClientID == strings.TrimSpace(common.GitHubClientId) && flow.Verifier != "" &&
+		binding != "" && subtle.ConstantTimeCompare([]byte(flow.BrowserHash), []byte(oauth2.S256ChallengeFromVerifier(binding))) == 1
+}
 
 func init() {
 	Register("github", &GitHubProvider{})
@@ -50,21 +116,25 @@ func (p *GitHubProvider) IsEnabled() bool {
 }
 
 func (p *GitHubProvider) ExchangeToken(ctx context.Context, code string, c *gin.Context) (*OAuthToken, error) {
-	if code == "" {
+	value, _ := c.Get(GitHubOAuthFlowContextKey)
+	flow, ok := value.(*GitHubOAuthFlow)
+	if code == "" || !ok || flow == nil || flow.Verifier == "" {
 		return nil, NewOAuthError(common.NewMessage(msgInvalidCode))
 	}
 
 	values := map[string]string{
-		"client_id":     common.GitHubClientId,
-		"client_secret": common.GitHubClientSecret,
+		"client_id":     flow.ClientID,
+		"client_secret": strings.TrimSpace(common.GitHubClientSecret),
 		"code":          code,
+		"redirect_uri":  flow.RedirectURI,
+		"code_verifier": flow.Verifier,
 	}
-	jsonData, err := json.Marshal(values)
+	jsonData, err := common.Marshal(values)
 	if err != nil {
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", "https://github.com/login/oauth/access_token", bytes.NewBuffer(jsonData))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://github.com/login/oauth/access_token", bytes.NewReader(jsonData))
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +142,8 @@ func (p *GitHubProvider) ExchangeToken(ctx context.Context, code string, c *gin.
 	req.Header.Set("Accept", "application/json")
 
 	client := http.Client{
-		Timeout: 20 * time.Second,
+		Timeout:       20 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	res, err := client.Do(req)
 	if err != nil {
@@ -82,9 +153,12 @@ func (p *GitHubProvider) ExchangeToken(ctx context.Context, code string, c *gin.
 	defer res.Body.Close()
 
 	logger.LogDebug(ctx, "[OAuth-GitHub] ExchangeToken response status: %d", res.StatusCode)
+	if res.StatusCode != http.StatusOK {
+		return nil, NewOAuthError(common.NewMessage(msgTokenFailed, map[string]any{"provider": "GitHub"}))
+	}
 
 	var oAuthResponse gitHubOAuthResponse
-	err = json.NewDecoder(res.Body).Decode(&oAuthResponse)
+	err = common.DecodeJson(io.LimitReader(res.Body, 1<<20), &oAuthResponse)
 	if err != nil {
 		logger.LogError(ctx, common.LogText("[OAuth-GitHub] ExchangeToken decode error: %s", err.Error()))
 		return nil, err

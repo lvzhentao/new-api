@@ -402,6 +402,16 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) 
 }
 
 func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []*common.Message) {
+	if relayInfo.StrictImageTokenBilling {
+		// Never substitute an adaptor estimate or locally manufactured token for missing evidence.
+		usage = relayInfo.StrictImageUsage
+		if usage == nil {
+			usage = &dto.Usage{}
+			if relayInfo.StrictImageUsageFailure == "" {
+				relayInfo.StrictImageUsageFailure = "no_verified_upstream_usage"
+			}
+		}
+	}
 	originUsage := usage
 	var claudeStreamSource string
 	if usage != nil {
@@ -430,7 +440,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	if billingUsage == nil && snap != nil && billingexpr.UsesFixedPricingByHash(snap.ExprString, snap.ExprHash) {
 		billingUsage = &dto.Usage{PromptTokens: summary.PromptTokens, CompletionTokens: summary.CompletionTokens, TotalTokens: summary.TotalTokens}
 	}
-	if billingUsage != nil && !unverifiedClaudeStream {
+	if billingUsage != nil && !unverifiedClaudeStream && (!relayInfo.StrictImageTokenBilling || relayInfo.StrictImageUsage != nil) {
 		var tieredUsedVars map[string]bool
 		if snap := relayInfo.TieredBillingSnapshot; snap != nil {
 			tieredUsedVars = billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash)
@@ -452,6 +462,20 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 			if summary.FixedPriceBilling {
 				summary.AudioInputPrice = 0
 			}
+		}
+	}
+
+	if relayInfo.StrictImageTokenBilling {
+		// Only a successful, in-range token evaluation may become an actual debit.
+		if relayInfo.StrictImageUsageFailure == "" && (tieredResult == nil || tieredResult.BillingUnit != billingexpr.BillingUnitToken || tieredResult.Clamp != nil || tieredResult.ActualQuotaAfterGroup < 0) {
+			relayInfo.StrictImageUsageFailure = "invalid_token_settlement"
+		}
+		if relayInfo.StrictImageUsageFailure != "" {
+			summary.Quota = 0
+			tieredBillingApplied = false
+		} else {
+			summary.Quota = tieredResult.ActualQuotaAfterGroup
+			tieredResult.BillingTokens = &tieredTokens
 		}
 	}
 
@@ -479,7 +503,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 			summary.Quota = 0
 		}
 	}
-	if !summary.hasBillableUsage() {
+	if !summary.hasBillableUsage() && !(relayInfo.StrictImageTokenBilling && relayInfo.StrictImageUsage != nil) {
 		extraContent = append(extraContent, common.NewMessage("Upstream returned no usage, so nothing was charged (possibly an upstream timeout)"))
 		logger.LogError(ctx, common.LogText("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, summary.ModelName, relayInfo.FinalPreConsumedQuota))
 	} else {
@@ -513,6 +537,13 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		other.SetPublic("usage_semantic", "anthropic")
 	} else {
 		other = GenerateTextOtherInfo(ctx, relayInfo, summary.ModelRatio, summary.GroupRatio, summary.CompletionRatio, summary.CacheTokens, summary.CacheRatio, summary.ModelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
+	}
+	if relayInfo.StrictImageTokenBilling {
+		status := relayInfo.StrictImageUsageFailure
+		if status == "" {
+			status = "verified"
+		}
+		other.SetAdmin("strict_image_usage", status)
 	}
 	if claudeStreamSource != "" {
 		other.SetAdmin("claude_stream_usage_source", claudeStreamSource)

@@ -7,10 +7,12 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -855,4 +857,160 @@ func TestSharedGPTImageAliasKeepsMappedPluginPricesIndependent(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestVoiceMeterRequiresNativeProtocolAndExactFields(t *testing.T) {
+	kinds := map[string]bool{"ai_cr": true, "p": true, "c": true, "cr": true, "ai": true, "ao": true, "img": true, "img_cr": true, "duration_seconds": true, "active_seconds": true, "standby_seconds": true}
+	for _, tc := range []struct {
+		name, path string
+		format     types.RelayFormat
+		valid      bool
+	}{
+		{"gpt-realtime-2.1", "/v1/realtime?model=gpt-realtime-2.1", types.RelayFormatOpenAIRealtime, true},
+		{"gpt-realtime-2.1", "/v1/chat/completions", types.RelayFormatOpenAI, false},
+		{"gpt-realtime-translate", "/v1/realtime", types.RelayFormatOpenAIRealtime, false},
+		{"gpt-live-1", "/v1/live/sessions", types.RelayFormatOpenAIRealtime, true},
+		{"gpt-live-1", "/v1/realtime", types.RelayFormatOpenAIRealtime, false},
+		{"gpt-transcribe", "/v1/audio/transcriptions", types.RelayFormatOpenAIAudio, true},
+		{"gpt-transcribe", "/v1/audio/speech", types.RelayFormatOpenAIAudio, false},
+		{"gpt-realtime-whisper", "/v1/realtime?intent=transcription", types.RelayFormatOpenAIRealtime, true},
+		{"gpt-realtime-whisper", "/v1/realtime", types.RelayFormatOpenAIRealtime, false},
+	} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("GET", tc.path, nil)
+		err := validateVoicePricing(c, &relaycommon.RelayInfo{RelayFormat: tc.format}, voiceMeter(tc.name), kinds)
+		assert.Equal(t, tc.valid, err == nil, "%s %s", tc.name, tc.path)
+		require.Error(t, validateVoicePricing(c, &relaycommon.RelayInfo{RelayFormat: tc.format}, voiceMeter(tc.name), nil))
+	}
+}
+
+func TestImageGroupExpressionIsolation(t *testing.T) {
+	const target = "gpt-image-2"
+	const expr = `tier("standard", p * 5 + img * 8 + c * 30)`
+	actualModels := map[string]string{target: expr, "gpt-image-2-2026-04-21": expr, "gpt-image-1.5": `tier("standard", p * 5 + cr * 1.25 + img * 8 + img_cr * 2 + c * 10 + img_o * 32)`}
+	saved := config.GlobalConfig.ExportAllConfigs()
+	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)) })
+	encoded, err := common.Marshal(map[string]map[string]string{"metered": actualModels, "same": {target: expr}, "different": {target: "tier(\"tokens\", p * 7 + c * 30)"}})
+	require.NoError(t, err)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"billing_setting.image_group_expr": string(encoded),
+		"billing_setting.billing_mode":     `{"gpt-image-2":"tiered_expr","client-alias":"tiered_expr"}`,
+		"billing_setting.billing_expr":     `{"gpt-image-2":"tier(\"global\", fixed(0.1))","client-alias":"tier(\"global\", fixed(0.1))"}`,
+		"group_ratio_setting.group_ratio":  `{"metered":1,"same":1,"different":1,"other":1}`,
+	}))
+	for name, expected := range actualModels {
+		got, ok := billing_setting.GetImageGroupExpr("metered", name)
+		require.True(t, ok)
+		assert.Equal(t, expected, got)
+	}
+	global, override, ok := billing_setting.ResolveTaskBillingExpr("plugin", target, target)
+	require.True(t, ok)
+	assert.False(t, override)
+	assert.Equal(t, `tier("global", fixed(0.1))`, global)
+	for _, tc := range []struct {
+		name, model, group string
+		format             types.RelayFormat
+		channel            int
+		strict, fail       bool
+	}{
+		{"unaffected pinned group", target, "auto", types.RelayFormatOpenAIImage, constant.ChannelTypeOpenAI, false, false},
+		{"unresolved pinned group", target, "auto", types.RelayFormatOpenAIImage, constant.ChannelTypeOpenAI, false, true},
+		{"real auto selection", target, "metered", types.RelayFormatOpenAIImage, constant.ChannelTypeOpenAI, true, false},
+		{"other group", target, "other", types.RelayFormatOpenAIImage, constant.ChannelTypeOpenAI, false, false},
+		{"exact client alias", "client-alias", "metered", types.RelayFormatOpenAIImage, constant.ChannelTypeOpenAI, false, false},
+		{"chat cannot use fixed price", target, "metered", types.RelayFormatOpenAI, constant.ChannelTypeOpenAI, false, true},
+		{"unsupported direct adaptor", target, "metered", types.RelayFormatOpenAIImage, constant.ChannelTypeGemini, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+			ctx.Set(jsplugin.ContextKeyRelayEndpoint, jsplugin.PinnedEndpoint{Model: tc.model, Candidates: []jsplugin.ProtocolBinding{{Plugin: &jsplugin.LoadedPlugin{Meta: jsplugin.Meta{Key: "plugin"}}, Model: tc.model}}})
+			ctx.Request.Header.Set("X-Group", "metered")
+			ctx.Set("auto_group", tc.group)
+			userGroup := "metered"
+			if tc.name == "unaffected pinned group" {
+				userGroup = "other"
+			}
+			common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, []string{userGroup})
+			common.SetContextKey(ctx, constant.ContextKeyChannelType, tc.channel)
+			info := &relaycommon.RelayInfo{OriginModelName: tc.model, UsingGroup: "auto", UserGroup: userGroup, RelayMode: relayconstant.RelayModeImagesGenerations, RelayFormat: tc.format, Request: &dto.ImageRequest{Model: tc.model}}
+			price, err := ModelPriceHelper(ctx, info, 1000, &types.TokenCountMeta{})
+			if tc.fail {
+				require.Error(t, err)
+				assert.False(t, info.StrictImageTokenBilling)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, info.TieredBillingSnapshot)
+			assert.Equal(t, tc.strict, info.StrictImageTokenBilling)
+			if !tc.strict {
+				assert.Equal(t, 50000, price.QuotaToPreConsume)
+				if tc.model == target {
+					info.UsingGroup = "metered"
+					require.Error(t, ValidateImageGroupBillingAttempt(ctx, info))
+				}
+				return
+			}
+			assert.Equal(t, 2500, price.QuotaToPreConsume)
+			assert.Equal(t, expr, info.TieredBillingSnapshot.ExprString)
+			for _, group := range []string{"different", "other"} {
+				info.UsingGroup = group
+				require.Error(t, ValidateImageGroupBillingAttempt(ctx, info))
+			}
+			info.UsingGroup = "same"
+			require.NoError(t, ValidateImageGroupBillingAttempt(ctx, info))
+			common.SetContextKey(ctx, constant.ContextKeyChannelType, constant.ChannelTypeGemini)
+			require.Error(t, ValidateImageGroupBillingAttempt(ctx, info))
+		})
+	}
+}
+
+func TestImageGroupExpressionReload(t *testing.T) {
+	const group = "image-reload"
+	const name = "gpt-image-1.5"
+	const expr = `tier("token", p * 5 + c * 30)`
+	key := billing_setting.ImageGroupExprOption
+	var fresh billing_setting.BillingSetting
+	defaults, err := config.ConfigToMap(&fresh)
+	require.NoError(t, err)
+	assert.JSONEq(t, "{}", defaults["image_group_expr"])
+	require.NoError(t, config.UpdateConfigFromMap(&fresh, map[string]string{"image_group_expr": `{"x":{"gpt-image-2":"p"}}`}))
+	defaults, err = config.ConfigToMap(&fresh)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"x":{"gpt-image-2":"p"}}`, defaults["image_group_expr"])
+	original := config.GlobalConfig.ExportAllConfigs()[key]
+	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{key: original})) })
+	values, err := common.Marshal(map[string]map[string]string{group: {name: expr}})
+	require.NoError(t, err)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{key: string(values)}))
+	got, ok := billing_setting.GetImageGroupExpr(group, name)
+	require.True(t, ok)
+	assert.Equal(t, expr, got)
+	for _, bad := range []string{
+		`null`, `[]`, `{"auto":{"gpt-image-2":"p"}}`, `{"g":{"alias":"p"}}`, `{"g":{"gpt-image-2":"image_count"}}`,
+		`{"g":{"gpt-image-2":"tier(\"base\", fixed(0.1))"}}`, `{"g":{"gpt-image-2":"u(\"image_count\")"}}`, `{"g":{"gpt-image-2":"p * -1"}}`,
+		`{"g":{"gpt-image-2":"p + cr"}}`, `{"g":{"gpt-image-2-2026-04-21":"img_cr * 2"}}`,
+	} {
+		_, err := billing_setting.ParseImageGroupPrices([]byte(bad))
+		require.Error(t, err)
+		// Invalid persisted data must not partially replace an active table.
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{key: bad}))
+		got, ok := billing_setting.GetImageGroupExpr(group, name)
+		require.True(t, ok)
+		assert.Equal(t, expr, got)
+	}
+	// Reloads publish a whole immutable table while relays are reading it.
+	started := make(chan struct{})
+	seen := make(chan string, 1)
+	go func() {
+		close(started)
+		value, _ := billing_setting.GetImageGroupExpr(group, name)
+		seen <- value
+	}()
+	<-started
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{key: "{}"}))
+	assert.Contains(t, []string{"", expr}, <-seen)
+	_, ok = billing_setting.GetImageGroupExpr(group, name)
+	assert.False(t, ok)
+	assert.JSONEq(t, "{}", config.GlobalConfig.ExportAllConfigs()[key])
 }

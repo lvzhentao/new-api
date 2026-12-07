@@ -32,6 +32,7 @@ type oauthStateRequest struct {
 type oauthFlowPayload struct {
 	AffiliateCode   string                         `json:"affiliate_code,omitempty"`
 	Verification    *service.OAuthVerificationFlow `json:"verification,omitempty"`
+	GitHub          *oauth.GitHubOAuthFlow         `json:"github,omitempty"`
 	Telegram        *oauth.TelegramOAuthFlow       `json:"telegram,omitempty"`
 	SessionIdentity *service.AuthIdentity          `json:"session_identity,omitempty"`
 	Authorization   *model.AuthFlowAuthorization   `json:"authorization,omitempty"`
@@ -62,8 +63,21 @@ func GenerateOAuthCode(c *gin.Context) {
 	}
 	userID := 0
 	sessionID := ""
+	githubBinding := ""
 	flowPayload := oauthFlowPayload{AffiliateCode: request.Aff}
 	bindingStarted := false
+	if request.Provider == "github" {
+		if !common.GitHubOAuthEnabled {
+			common.ApiErrorT(c, "{{provider}} login and registration has not been enabled by administrator", providerParams("GitHub"))
+			return
+		}
+		githubBinding, _ = c.Cookie(oauth.GitHubOAuthCookieName)
+		flowPayload.GitHub, githubBinding = oauth.NewGitHubOAuthFlow(c.Request.Host, c.GetHeader("Origin"), githubBinding)
+		if flowPayload.GitHub == nil {
+			writeAccountStatusError(c, http.StatusForbidden, "Invalid parameters")
+			return
+		}
+	}
 	if request.Provider == "telegram" {
 		telegramFlow, err := oauth.NewTelegramOAuthFlow()
 		if err != nil {
@@ -132,6 +146,13 @@ func GenerateOAuthCode(c *gin.Context) {
 	}
 	bindingStarted = request.Intent == model.AuthFlowIntentBind
 	data := gin.H{"flow_token": state, "expires_at": expiresAt.Unix()}
+	if flowPayload.GitHub != nil {
+		http.SetCookie(c.Writer, &http.Cookie{
+			Name: oauth.GitHubOAuthCookieName, Value: githubBinding, Path: "/",
+			MaxAge: int(oauthAuthFlowTTL / time.Second), Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		})
+		data["authorization_url"] = flowPayload.GitHub.AuthorizationURL(state)
+	}
 	if flowPayload.Telegram != nil {
 		data["authorization_url"] = flowPayload.Telegram.AuthorizationURL(state)
 	}
@@ -231,6 +252,16 @@ func HandleOAuth(c *gin.Context) {
 		common.ApiErrorT(c, "{{provider}} login and registration has not been enabled by administrator", providerParams(provider.GetName()))
 		return
 	}
+	if providerName == "github" {
+		var payload oauthFlowPayload
+		binding, _ := c.Cookie(oauth.GitHubOAuthCookieName)
+		if err := common.UnmarshalJsonStr(pendingFlow.Payload, &payload); err != nil ||
+			!payload.GitHub.MatchesBrowser(c.Request.Host, binding) {
+			writeAccountStatusError(c, http.StatusForbidden, "State parameter is empty or mismatched")
+			return
+		}
+		c.Set(oauth.GitHubOAuthFlowContextKey, payload.GitHub)
+	}
 
 	// 4. Handle error from provider
 	errorCode := c.Query("error")
@@ -251,6 +282,15 @@ func HandleOAuth(c *gin.Context) {
 	}
 	// 5. Exchange code for token
 	code := c.Query("code")
+	var flow *model.AuthFlow
+	if providerName == "github" && code != "" && pendingFlow.Intent != model.AuthFlowIntentBind {
+		// 登录和二次验证先消耗 state；账户绑定保留原有的事务内消耗与会话校验。
+		flow, err = model.ConsumeAuthFlow(state, consumeMatch)
+		if err != nil {
+			writeAccountStatusError(c, http.StatusForbidden, "State parameter is empty or mismatched")
+			return
+		}
+	}
 	token, err := provider.ExchangeToken(c.Request.Context(), code, c)
 	if err != nil {
 		if providerName == "telegram" {
@@ -275,10 +315,12 @@ func HandleOAuth(c *gin.Context) {
 		bindSucceeded, notificationFailed = handleOAuthBind(c, providerName, provider, oauthUser, pendingFlow, state, consumeMatch)
 		return
 	}
-	flow, err := model.ConsumeAuthFlow(state, consumeMatch)
-	if err != nil {
-		writeAccountStatusError(c, http.StatusForbidden, "State parameter is empty or mismatched")
-		return
+	if flow == nil {
+		flow, err = model.ConsumeAuthFlow(state, consumeMatch)
+		if err != nil {
+			writeAccountStatusError(c, http.StatusForbidden, "State parameter is empty or mismatched")
+			return
+		}
 	}
 
 	switch flow.Intent {

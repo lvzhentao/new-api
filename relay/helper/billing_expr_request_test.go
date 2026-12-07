@@ -2,6 +2,7 @@ package helper
 
 import (
 	"bytes"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -72,4 +73,32 @@ func TestBuildBillingExprRequestInputFromRequest(t *testing.T) {
 	require.True(t, ojson.GetBytes(input.Body, "stream").Bool())
 	require.Equal(t, "user", ojson.GetBytes(input.Body, "messages.0.role").String())
 	require.Equal(t, float64(3000), ojson.GetBytes(input.Body, "max_tokens").Float())
+}
+
+func TestSpeechInputMeter(t *testing.T) {
+	// Mono 16-bit PCM at 8 kHz; 10,000 frames are exactly 1.25 seconds.
+	header, err := hex.DecodeString("52494646444e000057415645666d74201000000001000100401f0000803e00000200100064617461204e0000")
+	require.NoError(t, err)
+	wave := append(header, make([]byte, 20000)...)
+	seconds, err := PCMAudioSeconds(bytes.NewReader(wave), int64(len(wave)))
+	require.NoError(t, err)
+	assert.Equal(t, 1.25, seconds)
+	for _, bad := range [][]byte{wave[:20], wave[:len(wave)-2], append(append([]byte(nil), wave...), 1)} {
+		_, err = PCMAudioSeconds(bytes.NewReader(bad), int64(len(bad)))
+		require.Error(t, err)
+	}
+	for _, tc := range []struct {
+		v    billingexpr.RequestInput
+		expr string
+		want float64
+	}{
+		{billingexpr.RequestInput{InputAudioSeconds: seconds}, "input_audio_seconds * 220", 275},
+		{billingexpr.RequestInput{InputUTF8Bytes: len("中A🙂")}, "input_utf8_bytes * 50", 400},
+	} {
+		got, _, err := billingexpr.RunExprWithRequest(tc.expr, billingexpr.TokenParams{P: 999}, tc.v)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, got)
+		_, _, err = billingexpr.RunExpr(tc.expr, billingexpr.TokenParams{P: 999})
+		require.Error(t, err)
+	}
 }

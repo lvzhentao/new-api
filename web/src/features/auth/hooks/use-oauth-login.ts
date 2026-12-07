@@ -27,7 +27,6 @@ import { createServerError } from '@/lib/server-error-message'
 
 import { createOAuthAuthorization, createOAuthFlow, logout } from '../api'
 import {
-  buildGitHubOAuthUrl,
   buildDiscordOAuthUrl,
   buildOIDCOAuthUrl,
   buildLinuxDOOAuthUrl,
@@ -88,11 +87,12 @@ export function useOAuthLogin(
 
     try {
       await resetSession()
-      const state = await createOAuthFlow('github', 'login')
-      rememberOAuthLoginRedirect(state, redirectTo)
-
-      const url = buildGitHubOAuthUrl(status.github_client_id, state)
-      window.open(url, '_self')
+      const authorization = await createOAuthAuthorization('github', 'login')
+      if (!authorization.authorizationUrl) {
+        throw new AuthOperationError('Failed to initialize OAuth')
+      }
+      rememberOAuthLoginRedirect(authorization.state, redirectTo)
+      window.open(authorization.authorizationUrl, '_self')
     } catch (error) {
       handleServerError(
         AuthOperationError.from(error, t('Failed to start GitHub login'))

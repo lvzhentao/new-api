@@ -1,3 +1,4 @@
+import { act, render, renderHook, screen } from '@testing-library/react'
 /*
 Copyright (C) 2023-2026 QuantumNous
 
@@ -16,18 +17,145 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { act, renderHook } from '@testing-library/react'
+// @vitest-environment-options {"url":"https://gateway.example.test"}
+import { createElement } from 'react'
 import { toast } from 'sonner'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 
 import { api, type RefreshOutcome } from '@/lib/api'
 import type { AuthBundle } from '@/stores/auth-store'
 
-import { executeLogout } from './api'
+import { createOAuthAuthorization, executeLogout } from './api'
+import { OAuthProviders } from './components/oauth-providers'
 import { useOAuthLogin } from './hooks/use-oauth-login'
 import { consumeOAuthLoginRedirect } from './lib/oauth-callback-mode'
 
 afterEach(() => vi.restoreAllMocks())
+
+const githubAuthorizationUrl = `https://github.com/login/oauth/authorize?${new URLSearchParams(
+  {
+    client_id: 'test-client',
+    state: 'github-state',
+    code_challenge_method: 'S256',
+    code_challenge: 'A'.repeat(43),
+    redirect_uri: 'https://gateway.example.test/oauth/github',
+  }
+)}`
+
+test.each([
+  ['https://gateway.example.test', true],
+  ['https://other.example.test', false],
+  ['http://gateway.example.test', false],
+  ['invalid', false],
+  [undefined, false],
+] as const)(
+  'only shows the GitHub login and registration button on the configured HTTPS origin: %s',
+  (serverAddress, visible) => {
+    render(
+      createElement(OAuthProviders, {
+        status: {
+          github_oauth: true,
+          github_client_id: 'test-client',
+          discord_oauth: true,
+          server_address: serverAddress,
+        },
+      })
+    )
+
+    expect(
+      !!screen.queryByRole('button', { name: /Continue with GitHub/ })
+    ).toBe(visible)
+    expect(
+      screen.getByRole('button', { name: /Continue with Discord/ })
+    ).toBeInTheDocument()
+  }
+)
+
+test('starts GitHub OAuth using the server authorization URL', async () => {
+  vi.spyOn(window, 'localStorage', 'get').mockReturnValue(window.sessionStorage)
+  vi.spyOn(api, 'post').mockImplementation(async (url) => {
+    if (url === '/api/oauth/state') {
+      return {
+        data: {
+          success: true,
+          data: {
+            flow_token: 'github-state',
+            authorization_url: githubAuthorizationUrl,
+          },
+        },
+      }
+    }
+    if (url === '/api/user/auth/logout') return { data: { success: true } }
+    throw new Error(`Unexpected POST ${url}`)
+  })
+  const open = vi.spyOn(window, 'open').mockReturnValue(null)
+  const { result } = renderHook(() =>
+    useOAuthLogin({ github_oauth: true, github_client_id: 'test-client' })
+  )
+
+  await act(() => result.current.handleGitHubLogin())
+
+  expect(open).toHaveBeenCalledExactlyOnceWith(githubAuthorizationUrl, '_self')
+})
+
+test.each([
+  ['a legacy state-only response', 'github-state'],
+  ['a missing server URL', { flow_token: 'github-state' }],
+  [
+    'an unexpected authorization origin',
+    {
+      flow_token: 'github-state',
+      authorization_url: githubAuthorizationUrl.replace(
+        'github.com',
+        'gateway.example.test'
+      ),
+    },
+  ],
+  [
+    'a mismatched state',
+    {
+      flow_token: 'github-state',
+      authorization_url: githubAuthorizationUrl.replace(
+        'state=github-state',
+        'state=other-state'
+      ),
+    },
+  ],
+  [
+    'an unsupported PKCE method',
+    {
+      flow_token: 'github-state',
+      authorization_url: githubAuthorizationUrl.replace('S256', 'plain'),
+    },
+  ],
+  [
+    'duplicate authorization state parameters',
+    {
+      flow_token: 'github-state',
+      authorization_url: `${githubAuthorizationUrl}&state=github-state`,
+    },
+  ],
+  [
+    'a callback with a query string',
+    {
+      flow_token: 'github-state',
+      authorization_url: `${githubAuthorizationUrl}%3Fextra%3D1`,
+    },
+  ],
+  [
+    'a callback with a fragment',
+    {
+      flow_token: 'github-state',
+      authorization_url: `${githubAuthorizationUrl}%23section`,
+    },
+  ],
+])('rejects GitHub OAuth when the server returns %s', async (_name, data) => {
+  vi.spyOn(api, 'post').mockResolvedValue({ data: { success: true, data } })
+
+  await expect(createOAuthAuthorization('github', 'bind')).rejects.toThrow(
+    'Failed to initialize OAuth'
+  )
+})
 
 test.each([true, false])(
   'starts Telegram OAuth only when configuration is ready: %s',

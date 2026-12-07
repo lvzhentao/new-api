@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
@@ -22,23 +23,26 @@ const (
 	BillingModeTieredExpr   = "tiered_expr"
 	BillingModeField        = "billing_mode"
 	BillingExprField        = "billing_expr"
+	ImageGroupExprOption    = "billing_setting.image_group_expr"
 	PluginBillingExprOption = "billing_setting.plugin_billing_expr"
 	maxTaskExprSmokeTests   = 64
 )
 
 // BillingSetting is managed by config.GlobalConfig.Register.
 // DB keys: billing_setting.billing_mode, billing_setting.billing_expr,
-// billing_setting.plugin_billing_expr
+// billing_setting.plugin_billing_expr, billing_setting.image_group_expr
 type BillingSetting struct {
 	BillingMode       map[string]string `json:"billing_mode"`
 	BillingExpr       map[string]string `json:"billing_expr"`
 	PluginBillingExpr map[string]string `json:"plugin_billing_expr"`
+	ImageGroupExpr    imageGroupPrices  `json:"image_group_expr"`
 }
 
 var billingSetting = BillingSetting{
 	BillingMode:       make(map[string]string),
 	BillingExpr:       make(map[string]string),
 	PluginBillingExpr: make(map[string]string),
+	ImageGroupExpr:    imageGroupPrices{new(atomic.Pointer[imageGroupPriceTable])},
 }
 
 func init() {
@@ -76,6 +80,106 @@ func GetBillingExpr(model string) (string, bool) {
 		return expr, ok
 	}
 	return "", false
+}
+
+// The generic config manager decodes struct fields in place. Publish complete,
+// validated tables so hot reloads never expose a partial update to a relay.
+type imageGroupPrices struct {
+	current *atomic.Pointer[imageGroupPriceTable]
+}
+
+type imageGroupPriceTable struct {
+	raw    string
+	prices map[string]map[string]string
+}
+
+func (prices imageGroupPrices) snapshot() *imageGroupPriceTable {
+	if prices.current == nil {
+		return nil
+	}
+	return prices.current.Load()
+}
+
+func (prices imageGroupPrices) MarshalJSON() ([]byte, error) {
+	if snapshot := prices.snapshot(); snapshot != nil {
+		return []byte(snapshot.raw), nil
+	}
+	return []byte("{}"), nil
+}
+
+func (prices *imageGroupPrices) UnmarshalJSON(data []byte) error {
+	if current := prices.snapshot(); current != nil && current.raw == string(data) {
+		return nil // periodic option sync; do not re-run the expression smoke tests
+	}
+	table, err := ParseImageGroupPrices(data)
+	if err == nil {
+		if prices.current == nil {
+			prices.current = new(atomic.Pointer[imageGroupPriceTable])
+		}
+		prices.current.Store(&imageGroupPriceTable{raw: string(data), prices: table})
+	}
+	return err
+}
+
+// ParseImageGroupPrices is also used by the option API before persisting changes.
+func ParseImageGroupPrices(data []byte) (map[string]map[string]string, error) {
+	var table map[string]map[string]string
+	if err := common.Unmarshal(data, &table); err != nil || table == nil {
+		return nil, fmt.Errorf("image group prices must be a JSON object mapping groups to model expressions")
+	}
+	for group, models := range table {
+		if group == "" || group == "auto" || strings.TrimSpace(group) != group || models == nil {
+			return nil, fmt.Errorf("invalid image pricing group %q", group)
+		}
+		for name, expr := range models {
+			switch name {
+			case "gpt-image-2", "gpt-image-2-2026-04-21", "gpt-image-1.5":
+			default:
+				return nil, fmt.Errorf("unsupported image token billing model %q", name)
+			}
+			if err := SmokeTestExpr(expr); err != nil {
+				return nil, fmt.Errorf("image group %q model %q: %w", group, name, err)
+			}
+			hasTokens := false
+			for variable := range billingexpr.UsedVars(expr) {
+				switch variable {
+				case "cr", "img_cr":
+					if name != "gpt-image-1.5" {
+						return nil, fmt.Errorf("Images pricing for %s cannot use cached token prices", name)
+					}
+					hasTokens = true
+				case "p", "c", "len", "img", "img_o":
+					hasTokens = true
+				case "tier":
+				default:
+					return nil, fmt.Errorf("invalid image token price variable %q for %s", variable, name)
+				}
+			}
+			if !hasTokens || billingexpr.UsesFixedPricing(expr) {
+				return nil, fmt.Errorf("image group %q model %q requires a token price", group, name)
+			}
+		}
+	}
+	return table, nil
+}
+
+func GetImageGroupExpr(group, model string) (string, bool) {
+	if snapshot := billingSetting.ImageGroupExpr.snapshot(); snapshot != nil {
+		expr, ok := snapshot.prices[group][model]
+		return expr, ok
+	}
+	return "", false
+}
+
+func HasImageGroupExprForModel(model string) bool {
+	if snapshot := billingSetting.ImageGroupExpr.snapshot(); snapshot != nil {
+		for _, prices := range snapshot.prices {
+			if _, found := prices[model]; found {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func GetBuiltinBillingExpr(model string) (string, bool) {
@@ -374,8 +478,8 @@ func usageSmokeCombinationCount(dimensions []usageSmokeDimension, stopAfter int)
 
 func billingExprSmokeRequests() []billingexpr.RequestInput {
 	return []billingexpr.RequestInput{
-		{},
-		{
+		{InputAudioSeconds: 0.125, InputUTF8Bytes: 1},
+		{InputAudioSeconds: 7200, InputUTF8Bytes: 50000,
 			Headers: map[string]string{
 				"anthropic-beta": "fast-mode-2026-02-01",
 			},

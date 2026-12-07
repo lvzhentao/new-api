@@ -177,6 +177,9 @@ type RelayInfo struct {
 	// RequestPluginRecord, which every attempt keeps.
 	requestPluginIngressRecord int
 
+	// StrictImageTokenBilling requires upstream usage for the frozen group image rate.
+	StrictImageTokenBilling bool
+
 	PriceData hosttypes.PriceData
 
 	// QuotaClamp is set (non-nil) when a quota conversion saturated at the
@@ -187,9 +190,12 @@ type RelayInfo struct {
 	// TieredBillingSnapshot captures tiered billing rules at pre-consume time.
 	// Auto-group retries refresh its group-dependent fields before each attempt
 	// and again before settlement. Non-nil only when billing mode is "tiered_expr".
-	TieredBillingSnapshot *billingexpr.BillingSnapshot
-	BillingRequestInput   *billingexpr.RequestInput
-	BillingImageCount     *int
+	TieredBillingSnapshot        *billingexpr.BillingSnapshot
+	BillingRequestInput          *billingexpr.RequestInput
+	BillingImageCount            *int
+	StrictImageUsage             *dto.Usage // Set only from a verified upstream Images completion.
+	StrictImageUsageFailure      string     // Non-secret audit reason; empty for complete evidence.
+	UpstreamTranscriptionSeconds *float64   // Only set from a final upstream transcription usage object.
 	// ImageRequestCount is the effective quantity sent on the current attempt;
 	// ImageQuotaBeforeGroup is the frozen legacy estimate before request ratios.
 	ImageRequestCount     int

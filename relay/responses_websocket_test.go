@@ -16,6 +16,7 @@ import (
 	appdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -23,6 +24,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -770,6 +772,122 @@ func TestResponsesWSErrorAttribution(t *testing.T) {
 			assert.Equal(t, tc.terminal, terminal)
 			assert.Equal(t, tc.ambiguous, ambiguous)
 			assert.Equal(t, tc.controlError, controlError)
+		})
+	}
+}
+
+// Exercise the same websocket adapter, wallet reservation and final settlement
+// as a live request. Only the upstream connection may report billable tokens.
+func TestRealtimeWSBillsOnlyAuthoritativeCompletedResponses(t *testing.T) {
+	const name = "gpt-realtime-2.1"
+	const expr = `tier("standard", p*4 + c*24 + ai*32 + ao*64 + img*5 + cr*0.4 + ai_cr*0.4 + img_cr*0.5)`
+	const done = `{"type":"response.done","response":{"id":"resp_auth","status":"completed","model":"gpt-realtime-2.1","usage":{"input_tokens":160,"output_tokens":5,"total_tokens":165,"input_token_details":{"text_tokens":100,"audio_tokens":40,"image_tokens":20,"cached_tokens":75,"cached_tokens_details":{"text_tokens":60,"audio_tokens":10,"image_tokens":5}},"output_token_details":{"text_tokens":2,"audio_tokens":3}}}}`
+	const partial = `{"type":"response.output_text.delta","response_id":"resp_next","delta":"not metered"}`
+	const startingQuota = 10_000
+	const group = 0.8
+	const reserve = 200
+	for _, tc := range []struct {
+		name   string
+		frames []string
+		want   int
+	}{
+		{"complete replay and interrupted next turn", []string{done, done, partial}, 586},
+		{"only partial output before disconnect", []string{partial}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupRelayChannelDB(t)
+			origLog, origRedis, origBatch, origLogEnabled := model.LOG_DB, common.RedisEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled
+			model.LOG_DB, common.RedisEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled = db, false, false, true
+			t.Cleanup(func() {
+				model.LOG_DB, common.RedisEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled = origLog, origRedis, origBatch, origLogEnabled
+			})
+			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Log{}))
+			user := model.User{Username: "ws-fixture", Quota: startingQuota, Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Key: "ws-fixture-local", RemainQuota: startingQuota, Status: common.TokenStatusEnabled}
+			require.NoError(t, db.Create(&token).Error)
+			ch := model.Channel{Name: "ws-fixture", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled}
+			require.NoError(t, db.Create(&ch).Error)
+			up := websocket.Upgrader{}
+			peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := up.Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				for {
+					_, p, e := conn.ReadMessage()
+					if e != nil {
+						return
+					}
+					if strings.Contains(string(p), `"response.create"`) {
+						break
+					}
+				}
+				for _, s := range tc.frames {
+					if conn.WriteMessage(websocket.TextMessage, []byte(s)) != nil {
+						return
+					}
+				}
+				// Keep the trusted upstream open until the client explicitly disconnects.
+				_, _, _ = conn.ReadMessage()
+			}))
+			defer peer.Close()
+			finished := make(chan *types.NewAPIError, 1)
+			router := gin.New()
+			router.GET("/v1/realtime", func(c *gin.Context) {
+				conn, err := up.Upgrade(c.Writer, c.Request, nil)
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				common.SetContextKey(c, constant.ContextKeyChannelType, ch.Type)
+				common.SetContextKey(c, constant.ContextKeyChannelId, ch.Id)
+				common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, peer.URL)
+				common.SetContextKey(c, constant.ContextKeyOriginalModel, name)
+				info := &relaycommon.RelayInfo{UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, OriginModelName: name,
+					RelayMode: relayconstant.RelayModeRealtime, RelayFormat: types.RelayFormatOpenAIRealtime, ClientWs: conn, RequestURLPath: c.Request.URL.RequestURI(),
+					StartTime: time.Now(), UserGroup: "default", UsingGroup: "default", ForcePreConsume: true, UserSetting: dto.UserSetting{BillingPreference: "wallet_only"},
+					PriceData:             hosttypes.PriceData{GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: group}},
+					TieredBillingSnapshot: &billingexpr.BillingSnapshot{ModelName: name, BillingMode: "tiered_expr", ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), QuotaPerUnit: 500000, GroupRatio: group, EstimatedQuotaAfterGroup: reserve}}
+				if apiErr := service.PreConsumeBilling(c, reserve, info); apiErr != nil {
+					finished <- apiErr
+					return
+				}
+				finished <- WssHelper(c, info)
+			})
+			gateway := httptest.NewServer(router)
+			defer gateway.Close()
+			client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gateway.URL, "http")+"/v1/realtime?model="+name, nil)
+			require.NoError(t, err)
+			defer client.Close()
+			require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+			// Valid-looking usage sent by the customer must never enter the meter.
+			require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(strings.ReplaceAll(done, "resp_auth", "resp_client"))))
+			require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create"}`)))
+			for _, s := range tc.frames {
+				_, p, e := client.ReadMessage()
+				require.NoError(t, e)
+				require.JSONEq(t, s, string(p))
+			}
+			require.NoError(t, client.Close())
+			select {
+			case e := <-finished:
+				require.Nil(t, e)
+			case <-time.After(5 * time.Second):
+				t.Fatal("gateway did not settle after client disconnect")
+			}
+			require.NoError(t, db.First(&user, user.Id).Error)
+			require.NoError(t, db.First(&token, token.Id).Error)
+			assert.Equal(t, startingQuota-tc.want, user.Quota)
+			assert.Equal(t, startingQuota-tc.want, token.RemainQuota)
+			assert.Equal(t, tc.want, user.UsedQuota)
+			assert.Equal(t, tc.want, token.UsedQuota)
+			var logs []model.Log
+			require.NoError(t, db.Where("user_id = ? AND type = ?", user.Id, model.LogTypeConsume).Find(&logs).Error)
+			require.Len(t, logs, 1)
+			assert.Equal(t, tc.want, logs[0].Quota)
 		})
 	}
 }

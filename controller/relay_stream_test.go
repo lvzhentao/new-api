@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,12 +18,16 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -322,4 +328,139 @@ func TestStreamKeepAliveCancellation(t *testing.T) {
 	_, err := c.Writer.WriteString("data: done\n\n")
 	require.NoError(t, err)
 	require.True(t, strings.HasSuffix(recorder.Body.String(), "data: done\n\n"))
+}
+
+func TestImageGroupBillingDatabase(t *testing.T) {
+	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Token{}, &model.Channel{})
+	if env := "TEST_" + strings.ToUpper(string(dialect)); os.Getenv(env+"_LOG_DSN") != "" {
+		t.Setenv(env+"_DSN", os.Getenv(env+"_LOG_DSN"))
+	}
+	logDB, _ := openTaskDialectDatabase(t, &model.Log{})
+	oldDB, oldLogDB := model.DB, model.LOG_DB
+	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
+	oldRedis, oldCount, oldTimeout := common.RedisEnabled, constant.CountToken, constant.StreamingTimeout
+	model.DB, model.LOG_DB = db, logDB
+	common.SetDatabaseTypes(dialect, dialect)
+	common.RedisEnabled, constant.CountToken, constant.StreamingTimeout = false, true, 10
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = oldDB, oldLogDB
+		common.SetDatabaseTypes(oldMain, oldLog)
+		common.RedisEnabled, constant.CountToken, constant.StreamingTimeout = oldRedis, oldCount, oldTimeout
+	})
+	service.InitHttpClient()
+	const key = "billing_setting.image_group_expr"
+	previous := map[string]string{}
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(k, v string) error {
+		if k == key {
+			previous[k] = v
+		}
+		return nil
+	}))
+	oldPrices, oldRatios := ratio_setting.ModelPrice2JSONString(), ratio_setting.GroupRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(previous))
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(oldPrices))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(oldRatios))
+	})
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{key: `{"metered":{"gpt-image-2":"tier(\"standard\",p*5+img*8+c*30)","gpt-image-1.5":"tier(\"standard\",p*5+cr*1.25+img*8+img_cr*2+c*10+img_o*32)"}}`}))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"gpt-image-2":0.1,"gpt-image-1.5":0.1}`))
+
+	const input = `"input_tokens":1000,"input_tokens_details":{"text_tokens":400,"image_tokens":600}`
+	const whole = `{` + input + `,"output_tokens":100,"total_tokens":1100}`
+	const mixed = `{"input_tokens":1000,"input_tokens_details":{"text_tokens":400,"image_tokens":600,"cached_tokens":300,"cached_tokens_details":{"text_tokens":100,"image_tokens":200}},"output_tokens":100,"output_tokens_details":{"text_tokens":20,"image_tokens":80},"total_tokens":1100}`
+	const wallet = 200000
+	for i, tc := range []struct {
+		name, model, group, usage string
+		stream, truncate          bool
+		ratio                     float64
+		quota                     int
+	}{
+		{"measured_image_2", "gpt-image-2", "metered", whole, false, false, 1, 4900},
+		{"mixed_cached_1_5_single_group_multiplier", "gpt-image-1.5", "metered", mixed, true, false, 1.5, 5989},
+		{"missing_output_refunds", "gpt-image-2", "metered", `{` + input + `}`, false, false, 1, 0},
+		{"interrupted_stream_refunds", "gpt-image-2", "metered", whole, true, true, 1, 0},
+		{"other_group_still_per_image", "gpt-image-2", "ordinary", `{}`, false, false, 1, 50000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(fmt.Sprintf(`{"metered":%g,"ordinary":1}`, tc.ratio)))
+			user := model.User{Username: fmt.Sprintf("image-bill-%d", i), AffCode: strconv.Itoa(i), Quota: wallet, Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Key: user.Username, Name: user.Username, RemainQuota: wallet, Status: common.TokenStatusEnabled}
+			require.NoError(t, db.Create(&token).Error)
+			ch := model.Channel{Name: user.Username, Key: "fixture", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled}
+			require.NoError(t, db.Create(&ch).Error)
+			payload := `{"data":[{"b64_json":"aW1n"}],"usage":` + tc.usage + `}`
+			if tc.stream {
+				payload = "data: " + `{"type":"image_generation.completed","b64_json":"aW1n","usage":` + tc.usage + `}` + "\n\n"
+				if !tc.truncate {
+					payload += "data: [DONE]\n\n"
+				}
+			}
+			held := make(chan int, 1)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				remaining, err := model.GetUserQuota(user.Id, true)
+				assert.NoError(t, err)
+				held <- wallet - remaining
+				if tc.stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+				} else {
+					w.Header().Set("Content-Type", "application/json")
+				}
+				if tc.truncate { // Peer closes before its declared response ends, after reporting usage.
+					w.Header().Set("Content-Length", strconv.Itoa(len(payload)+64))
+				}
+				_, _ = io.WriteString(w, payload)
+			}))
+			t.Cleanup(upstream.Close)
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(fmt.Sprintf(`{"model":%q,"prompt":"draw a triangle","stream":%t}`, tc.model, tc.stream)))
+			c.Request.Header.Set("Content-Type", "application/json")
+			t.Cleanup(func() { common.CleanupBodyStorage(c) })
+			common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{BillingPreference: "wallet_only"})
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, tc.group)
+			common.SetContextKey(c, constant.ContextKeyUserId, user.Id)
+			common.SetContextKey(c, constant.ContextKeyTokenId, token.Id)
+			common.SetContextKey(c, constant.ContextKeyTokenKey, token.Key)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, tc.model)
+			common.SetContextKey(c, constant.ContextKeyChannelType, ch.Type)
+			common.SetContextKey(c, constant.ContextKeyChannelId, ch.Id)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			common.SetContextKey(c, constant.ContextKeyChannelKey, ch.Key)
+			Relay(c, types.RelayFormatOpenAIImage)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			require.Contains(t, w.Body.String(), "aW1n")
+			require.Len(t, held, 1, "exactly one upstream request")
+			reservation := <-held
+			require.Positive(t, reservation, "wallet must have a nonzero hold before submission")
+			require.NoError(t, db.First(&user, user.Id).Error)
+			require.NoError(t, db.First(&token, token.Id).Error)
+			assert.Equal(t, wallet-tc.quota, user.Quota)
+			assert.Equal(t, wallet-tc.quota, token.RemainQuota)
+			assert.Equal(t, tc.quota, user.UsedQuota)
+			assert.Equal(t, tc.quota, token.UsedQuota)
+			var logs []model.Log
+			require.NoError(t, logDB.Where("user_id = ? AND type = ?", user.Id, model.LogTypeConsume).Find(&logs).Error)
+			require.Len(t, logs, 1)
+			log := logs[0]
+			assert.Equal(t, tc.quota, log.Quota)
+			assert.Equal(t, tc.group, log.Group)
+			assert.Equal(t, tc.model, log.ModelName)
+			if tc.quota == 0 {
+				assert.Zero(t, log.PromptTokens)
+				assert.Zero(t, log.CompletionTokens)
+			} else if tc.group == "metered" {
+				assert.Equal(t, 1000, log.PromptTokens)
+				assert.Equal(t, 100, log.CompletionTokens)
+			}
+			if tc.usage == mixed {
+				var other struct {
+					Tokens map[string]float64 `json:"billing_tokens"`
+				}
+				require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+				assert.Subset(t, other.Tokens, map[string]float64{"p": 300, "cr": 100, "img": 400, "img_cr": 200, "c": 20, "img_o": 80})
+			}
+			t.Logf("reserved=%d wallet_delta=%d token_delta=%d log_quota=%d", reservation, wallet-user.Quota, wallet-token.RemainQuota, log.Quota)
+		})
+	}
 }

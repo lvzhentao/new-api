@@ -45,6 +45,16 @@ func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
 	if c.Writer == nil {
 		return
 	}
+	_ = WriteResponseBytes(c, src, data)
+	c.Writer.Flush()
+}
+
+// WriteResponseBytes forwards the headers and body without flushing. The caller
+// chooses whether it needs a verified flush or a best-effort flush.
+func WriteResponseBytes(c *gin.Context, src *http.Response, data []byte) error {
+	if c.Writer == nil {
+		return io.ErrClosedPipe
+	}
 
 	body := io.NopCloser(bytes.NewBuffer(data))
 
@@ -75,5 +85,5 @@ func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
 	if err != nil {
 		logger.LogError(c, common.LogText("failed to copy response body: %s", err.Error()))
 	}
-	c.Writer.Flush()
+	return err
 }

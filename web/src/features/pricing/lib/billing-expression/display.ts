@@ -112,6 +112,7 @@ function tokenTier(
     return null
   }
   const prices: TokenTier['prices'] = {}
+  let inputExcludesCache = false
   const body = node.args[1]
   if (
     body.kind === 'call' &&
@@ -168,16 +169,27 @@ function tokenTier(
         remainder.left.kind !== 'variable' ||
         remainder.left.name !== 'len' ||
         remainder.right.kind !== 'variable' ||
-        remainder.right.name !== 'ai'
+        (remainder.right.name !== 'ai' && remainder.right.name !== 'cr')
       ) {
         return null
       }
+      inputExcludesCache = remainder.right.name === 'cr'
       variable = 'p'
     }
     if (Object.hasOwn(prices, variable)) return null
     prices[variable] = price
   }
-  if (Object.keys(prices).length === 0) return null
+  const fields = Object.keys(prices)
+  // Only display the cache-adjusted input term as a plain input price when
+  // cached tokens have their own price and there are no other usage buckets.
+  if (
+    fields.length === 0 ||
+    (inputExcludesCache &&
+      (!Object.hasOwn(prices, 'cr') ||
+        fields.some((field) => field !== 'p' && field !== 'c' && field !== 'cr')))
+  ) {
+    return null
+  }
   return { label: node.args[0].value, conditions, prices }
 }
 

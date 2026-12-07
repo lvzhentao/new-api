@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -89,6 +90,8 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 			var version string
 			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
 			t.Logf("database: %s", version)
+			t.Run("strict_realtime", func(t *testing.T) { runStrictRealtimeAccountingCases(t, db, logDB) })
+			t.Run("voice_duration", func(t *testing.T) { runVoiceDurationAccounting(t, db, logDB) })
 			runFixedPriceAccountingCases(t, db, logDB)
 		})
 	}
@@ -1774,6 +1777,158 @@ func TestClaudeStreamUsageSettlement(t *testing.T) {
 			} else {
 				assert.NotContains(t, admin, "claude_stream_settlement_failure")
 			}
+		})
+	}
+}
+
+func runStrictRealtimeAccountingCases(t *testing.T, db, logDB *gorm.DB) {
+	const name = "gpt-realtime-2.1"
+	const price = `tier("standard", p*4+c*24+cr*0.4+ai*32+ao*64+img*5+img_cr*0.5+ai_cr*0.4)`
+	const turn = `{"type":"response.done","response":{"id":"resp-A","status":"completed","usage":{"input_tokens":60,"output_tokens":15,"total_tokens":75,"input_token_details":{"text_tokens":10,"audio_tokens":20,"image_tokens":30,"cached_tokens":30,"cached_tokens_details":{"text_tokens":5,"audio_tokens":10,"image_tokens":15}},"output_token_details":{"text_tokens":10,"audio_tokens":5}}}}`
+	const lost = `{"type":"response.done","response":{"id":"resp-unreported","status":"completed","usage":null}}`
+	const starting = 100000
+	for _, tc := range []struct {
+		name string
+		paid bool
+	}{
+		{"trusted_turns_only", true},
+		{"no_trusted_usage_refunds_reservation", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			user := model.User{Username: "rtc_" + tc.name, Quota: starting, Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Key: fmt.Sprintf("rt-test-%d", user.Id), Name: "rt", RemainQuota: starting, Status: common.TokenStatusEnabled}
+			require.NoError(t, db.Create(&token).Error)
+			ch := model.Channel{Name: "rt-test", Key: "unused", Status: common.ChannelStatusEnabled}
+			require.NoError(t, db.Create(&ch).Error)
+			t.Cleanup(func() {
+				require.NoError(t, logDB.Where("user_id = ?", user.Id).Delete(&model.Log{}).Error)
+				require.NoError(t, db.Unscoped().Delete(&ch).Error)
+				require.NoError(t, db.Unscoped().Delete(&token).Error)
+				require.NoError(t, db.Unscoped().Delete(&user).Error)
+			})
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest("GET", "/v1/realtime?model="+name, nil)
+			info := &relaycommon.RelayInfo{UserId: user.Id, TokenId: token.Id, TokenKey: token.Key,
+				OriginModelName: name, RelayMode: relayconstant.RelayModeRealtime, RelayFormat: types.RelayFormatOpenAIRealtime,
+				UsingGroup: "default", UserGroup: "default", UserSetting: dto.UserSetting{BillingPreference: "wallet_only"},
+				ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: ch.Id, UpstreamModelName: name},
+				PriceData:       hosttypes.PriceData{GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 2}},
+				ForcePreConsume: true, StartTime: time.Now(), IsStream: true,
+				TieredBillingSnapshot: &billingexpr.BillingSnapshot{ModelName: name, BillingMode: "tiered_expr", ExprString: price, ExprHash: billingexpr.ExprHashString(price), QuotaPerUnit: 1000000, GroupRatio: 2, EstimatedQuotaAfterGroup: 100}}
+			require.Nil(t, PreConsumeBilling(ctx, 100, info))
+			var meter RealtimeMeter
+			want := 0
+			if tc.paid {
+				d, err := meter.Observe(info, []byte(turn))
+				require.NoError(t, err)
+				// Non-cached text/audio/image: 5/10/15, cached: 5/10/15; output text/audio: 10/5.
+				assert.Equal(t, 1977, d)
+				d, err = meter.Observe(info, []byte(turn))
+				require.NoError(t, err)
+				assert.Zero(t, d, "a response may only be billed once")
+				d, err = meter.Observe(info, []byte(strings.Replace(turn, "resp-A", "resp-B", 1)))
+				require.NoError(t, err)
+				assert.Equal(t, 1977, d)
+				// The same ID with a second internally consistent but different split
+				// revokes only that turn, even if the first version is sent again.
+				third := strings.Replace(turn, "resp-A", "resp-C", 1)
+				d, err = meter.Observe(info, []byte(third))
+				require.NoError(t, err)
+				assert.Equal(t, 1977, d)
+				conflict := strings.Replace(third, `"output_token_details":{"text_tokens":10,"audio_tokens":5}`, `"output_token_details":{"text_tokens":9,"audio_tokens":6}`, 1)
+				d, err = meter.Observe(info, []byte(conflict))
+				require.NoError(t, err)
+				assert.Zero(t, d)
+				d, err = meter.Observe(info, []byte(third))
+				require.NoError(t, err)
+				assert.Zero(t, d)
+				want = 3954
+			}
+			for i, invalid := range []string{
+				lost,
+				strings.Replace(turn, "response.done", "response.created", 1),
+				strings.Replace(turn, `"status":"completed"`, `"status":"cancelled"`, 1),
+				strings.Replace(turn, `"image_tokens":30,`, "", 1),
+				strings.Replace(turn, `"cached_tokens":30`, `"cached_tokens":31`, 1),
+				strings.Replace(turn, `"total_tokens":75`, `"total_tokens":9223372036854775807`, 1),
+				strings.Replace(turn, `"image_tokens":30`, `"image_tokens":-30`, 1),
+			} {
+				d, _ := meter.Observe(info, []byte(strings.Replace(invalid, "resp-A", fmt.Sprintf("resp-bad-%d", i), 1)))
+				assert.Zero(t, d, "unverifiable response")
+			}
+			require.NoError(t, meter.Settle(ctx, info))
+			require.NoError(t, meter.Settle(ctx, info), "repeated close must not charge or log twice")
+			require.NoError(t, db.First(&user, user.Id).Error)
+			require.NoError(t, db.First(&token, token.Id).Error)
+			require.NoError(t, db.First(&ch, ch.Id).Error)
+			assert.Equal(t, starting-want, user.Quota)
+			assert.Equal(t, starting-want, token.RemainQuota)
+			assert.Equal(t, want, user.UsedQuota)
+			assert.Equal(t, want, token.UsedQuota)
+			assert.Equal(t, int64(want), ch.UsedQuota)
+			var logs []model.Log
+			require.NoError(t, logDB.Where("user_id = ? AND type = ?", user.Id, model.LogTypeConsume).Find(&logs).Error)
+			require.Len(t, logs, 1)
+			assert.Equal(t, want, logs[0].Quota)
+			if tc.paid {
+				var other struct {
+					Tokens map[string]float64 `json:"billing_tokens"`
+				}
+				require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &other))
+				for field, count := range map[string]float64{"p": 10, "c": 20, "len": 120, "ai": 20, "ao": 10, "img": 30, "cr": 10, "ai_cr": 20, "img_cr": 30} {
+					assert.Equal(t, count, other.Tokens[field], "billable %s", field)
+				}
+			}
+		})
+	}
+}
+
+func runVoiceDurationAccounting(t *testing.T, db, logDB *gorm.DB) {
+	t.Helper()
+	const initial = 10000
+	for n, test := range []struct {
+		name     string
+		seconds  float64
+		measured bool
+		want     int
+	}{
+		{"fractional duration", 12.5, true, 234}, {"insufficient funds release reservation", 1000, true, 0}, {"missing releases all", 0, false, 0}, {"mixed or overlimit", MaxVoiceDurationSeconds + 1, true, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			u := model.User{Username: fmt.Sprint("v-duration-", n), Quota: initial, Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&u).Error)
+			token := model.Token{UserId: u.Id, Key: fmt.Sprint("v-duration-key-", n), RemainQuota: initial, Status: common.TokenStatusEnabled}
+			require.NoError(t, db.Create(&token).Error)
+			ch := model.Channel{Name: "duration", Key: "unused", Status: common.ChannelStatusEnabled}
+			require.NoError(t, db.Create(&ch).Error)
+			t.Cleanup(func() {
+				require.NoError(t, logDB.Where("user_id = ?", u.Id).Delete(&model.Log{}).Error)
+				require.NoError(t, db.Unscoped().Delete(&token).Error)
+				require.NoError(t, db.Unscoped().Delete(&u).Error)
+				require.NoError(t, db.Unscoped().Delete(&ch).Error)
+			})
+			e := `tier("standard",duration_seconds*75)`
+			info := &relaycommon.RelayInfo{UserId: u.Id, TokenId: token.Id, TokenKey: token.Key, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: ch.Id}, OriginModelName: "gpt-transcribe", UsingGroup: "voice-test", UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}, StartTime: time.Now(), ForcePreConsume: true, PriceData: hosttypes.PriceData{GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 0.5}}, TieredBillingSnapshot: &billingexpr.BillingSnapshot{ExprString: e, ExprHash: billingexpr.ExprHashString(e), BillingMode: "tiered_expr", GroupRatio: 0.5, QuotaPerUnit: 500000}}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest("POST", "/v1/audio/transcriptions", nil)
+			require.Nil(t, PreConsumeBilling(c, 900, info))
+			held, err := model.GetUserQuota(u.Id, true)
+			require.NoError(t, err)
+			require.Equal(t, initial-900, held)
+			require.NoError(t, SettleVoiceDuration(c, info, billingexpr.TokenParams{DurationSeconds: test.seconds}, test.measured))
+			q, err := model.GetUserQuota(u.Id, true)
+			require.NoError(t, err)
+			assert.Equal(t, initial-test.want, q)
+			var got model.Token
+			require.NoError(t, db.First(&got, token.Id).Error)
+			assert.Equal(t, initial-test.want, got.RemainQuota)
+			var log model.Log
+			require.NoError(t, logDB.Where("user_id=?", u.Id).Take(&log).Error)
+			assert.Equal(t, test.want, log.Quota)
+			var other map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+			assert.Equal(t, test.measured && test.seconds <= MaxVoiceDurationSeconds, other["upstream_duration_verified"])
 		})
 	}
 }

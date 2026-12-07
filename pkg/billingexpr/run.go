@@ -67,20 +67,37 @@ func runProgram(prog *vm.Program, requestRules []RequestRuleTrace, usedVars map[
 		trace.ImageCount = &imageCount
 	}
 
+	if usedVars["input_audio_seconds"] && !(request.InputAudioSeconds > 0 && request.InputAudioSeconds <= MaxInputAudioSeconds) {
+		return 0, trace, fmt.Errorf("input audio duration missing or outside billing limits")
+	}
+	if usedVars["input_utf8_bytes"] && (request.InputUTF8Bytes < 1 || request.InputUTF8Bytes > MaxInputUTF8Bytes) {
+		return 0, trace, fmt.Errorf("input text missing or outside billing limits")
+	}
+	if usedVars["input_audio_seconds"] {
+		trace.BillingUnit = "audio_second"
+	}
+	if usedVars["input_utf8_bytes"] {
+		trace.BillingUnit = "utf8_byte"
+	}
 	env := map[string]any{
-		"image_count": float64(imageCount),
-		"p":           params.P,
-		"c":           params.C,
-		"len":         params.Len,
-		"cr":          params.CR,
-		"cc":          params.CC,
-		"cc1h":        params.CC1h,
-		"cc12h":       params.CC12h,
-		"img":         params.Img,
-		"img_cr":      params.ImgCR,
-		"img_o":       params.ImgO,
-		"ai":          params.AI,
-		"ao":          params.AO,
+		"input_audio_seconds": request.InputAudioSeconds, "input_utf8_bytes": float64(request.InputUTF8Bytes),
+		"image_count":      float64(imageCount),
+		"p":                params.P,
+		"c":                params.C,
+		"len":              params.Len,
+		"cr":               params.CR,
+		"cc":               params.CC,
+		"cc1h":             params.CC1h,
+		"cc12h":            params.CC12h,
+		"img":              params.Img,
+		"ai_cr":            params.AICR,
+		"duration_seconds": params.DurationSeconds,
+		"active_seconds":   params.ActiveSeconds,
+		"standby_seconds":  params.StandbySeconds,
+		"img_cr":           params.ImgCR,
+		"img_o":            params.ImgO,
+		"ai":               params.AI,
+		"ao":               params.AO,
 		"tier": func(name string, value float64) float64 {
 			trace.MatchedTier = name
 			trace.Cost = value

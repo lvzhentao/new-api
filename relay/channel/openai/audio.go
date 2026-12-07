@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"math"
+	"mime"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
@@ -117,12 +118,40 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, responseFormat string) (*types.NewAPIError, *dto.Usage) {
 	defer service.CloseResponseBodyGracefully(resp)
 
+	strict := info.GetBillingModelName() == "gpt-transcribe"
+	contentType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if strict {
+		info.UpstreamTranscriptionSeconds = nil
+		if contentType == "text/event-stream" {
+			info.IsStream = true
+			helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+				if err := helper.StringData(c, data); err != nil {
+					sr.Stop(err)
+					return
+				}
+				if done, seconds := transcriptionUsageSeconds([]byte(data), true); done {
+					info.UpstreamTranscriptionSeconds = seconds
+					sr.Done()
+				}
+			})
+			return nil, &dto.Usage{}
+		}
+	}
+
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError), nil
 	}
 	// 写入新的 response body
 	service.IOCopyBytesGracefully(c, resp, responseBody)
+
+	if strict {
+		// A transcript requested as plain text can itself contain convincing usage JSON.
+		if contentType == "application/json" && (responseFormat == "" || responseFormat == "json") {
+			_, info.UpstreamTranscriptionSeconds = transcriptionUsageSeconds(responseBody, false)
+		}
+		return nil, &dto.Usage{}
+	}
 
 	var responseData struct {
 		Usage *dto.Usage `json:"usage"`
@@ -145,4 +174,22 @@ func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 	usage.CompletionTokens = 0
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	return nil, usage
+}
+
+func transcriptionUsageSeconds(body []byte, stream bool) (done bool, seconds *float64) {
+	var r struct {
+		Type  string  `json:"type"`
+		Text  *string `json:"text"`
+		Usage struct {
+			Type    string   `json:"type"`
+			Seconds *float64 `json:"seconds"`
+		} `json:"usage"`
+	}
+	if err := common.Unmarshal(body, &r); err != nil || (stream && r.Type != "transcript.text.done") || (!stream && r.Type != "") {
+		return false, nil
+	}
+	if r.Text == nil || r.Usage.Type != "duration" || r.Usage.Seconds == nil || !(*r.Usage.Seconds >= 0 && *r.Usage.Seconds <= service.MaxVoiceDurationSeconds) {
+		return true, nil
+	}
+	return true, r.Usage.Seconds
 }
