@@ -102,6 +102,43 @@ func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, fo
 	return helper.ObjectData(c, lastStreamResponse)
 }
 
+// Only the numeric status is safe to return: the provider's status_msg can
+// include credentials or request data.
+func miniMaxChatError(raw []byte, missingChoices bool) *types.NewAPIError {
+	var err error
+	switch code := ojson.GetBytes(raw, "base_resp.status_code").Int(); {
+	case code != 0:
+		err = fmt.Errorf("MiniMax upstream error (status_code=%d)", code)
+	case ojson.GetBytes(raw, "error").Type != ojson.Null:
+		err = fmt.Errorf("MiniMax upstream returned an error")
+	case missingChoices:
+		err = fmt.Errorf("MiniMax upstream returned no completion choices")
+	default:
+		return nil
+	}
+	return types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway)
+}
+
+func miniMaxHasCompletionChoice(raw []byte) bool {
+	choices := ojson.GetBytes(raw, "choices")
+	if !choices.IsArray() {
+		return false
+	}
+	for _, choice := range choices.Array() {
+		if choice.Get("finish_reason").Str == constant.FinishReasonContentFilter {
+			return true
+		}
+		message := choice.Get("message")
+		for _, field := range []string{"content", "reasoning_content", "reasoning", "refusal", "function_call.name",
+			`content.#(text!="").text`, `content.#(refusal!="").refusal`, `reasoning_details.#(text!="").text`, `tool_calls.#(function.name!="").function.name`} {
+			if message.Get(field).Str != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	if resp == nil || resp.Body == nil {
 		logger.LogError(c, common.LogText("invalid response or response body"))
@@ -122,13 +159,49 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var secondLastStreamData string // 保留倒数第二个stream data；部分兼容网关把完整usage放在倒数第二个事件
 	seenStreamToolCalls := make(map[string]struct{})
 	var streamFunctionCallNames []string
+	miniMaxChat := info.IsMiniMaxOpenAIChat()
+	if miniMaxChat && strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
+		// MiniMax also returns a plain JSON error when streaming was requested.
+		const maxErrorEnvelope = 64 << 10
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorEnvelope))
+		if err == nil {
+			if apiErr := miniMaxChatError(body, false); apiErr != nil {
+				return nil, apiErr
+			}
+		}
+		return nil, types.NewOpenAIError(fmt.Errorf("MiniMax upstream did not return an event stream"), types.ErrorCodeBadResponse, http.StatusBadGateway)
+	}
+	var miniMaxHasChoice bool
+	var streamErr *types.NewAPIError
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
-		if lastStreamData != "" {
+		if miniMaxChat {
+			streamErr = miniMaxChatError(common.StringToByteSlice(data), false)
+			// 先解析当前帧，再决定是否写出缓冲帧；解析错误不能携带上游正文。
+			if streamErr == nil && processTokenData(info, data, &responseTextBuilder, &toolCount) != nil {
+				streamErr = types.NewOpenAIError(fmt.Errorf("MiniMax upstream returned an invalid stream frame"), types.ErrorCodeBadResponse, http.StatusBadGateway)
+			}
+			if !miniMaxHasChoice && streamErr == nil {
+				miniMaxHasChoice = hasOpenAIStreamOutput(data) || ojson.Get(data, `choices.#(finish_reason=="content_filter")`).Exists()
+				if !miniMaxHasChoice {
+					// Retain one role preamble, but never commit the response for
+					// role, keepalive or usage-only frames before a real choice.
+					if ojson.Get(data, "choices.0.delta.role").String() != "" {
+						lastStreamData = data
+					}
+					return
+				}
+			}
+		}
+		if lastStreamData != "" && (streamErr == nil || c.Writer.Written()) {
 			if err := HandleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
 				common.SysLog(common.LogText("error handling stream format: %s", err.Error()))
 				sr.Error(err)
 			}
+		}
+		if streamErr != nil {
+			sr.Stop(streamErr)
+			return
 		}
 		if len(data) > 0 {
 			if lastStreamData != "" {
@@ -137,19 +210,31 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 			lastStreamData = data
 			observeStreamChoices(info, data, seenStreamToolCalls, &streamFunctionCallNames)
-			if err := processTokenData(info, data, &responseTextBuilder, &toolCount); err != nil {
-				logger.LogError(c, common.LogText("error processing stream token data: %s", err.Error()))
-				sr.Error(err)
+			if !miniMaxChat {
+				if err := processTokenData(info, data, &responseTextBuilder, &toolCount); err != nil {
+					logger.LogError(c, common.LogText("error processing stream token data: %s", err.Error()))
+					sr.Error(err)
+				}
 			}
 		}
 	}, helper.WithFirstResponsePredicate(hasOpenAIStreamOutput))
 
 	info.StreamStatus.RequireTerminal()
+	if miniMaxChat && !miniMaxHasChoice && streamErr == nil {
+		streamErr = miniMaxChatError(nil, true)
+		info.StreamStatus.MarkFailed(string(streamErr.GetErrorCode()), string(streamErr.GetErrorType()), streamErr.StatusCode)
+	}
+	if streamErr != nil {
+		if c.Writer.Written() {
+			types.ErrOptionWithSkipRetry()(streamErr)
+		}
+		return nil, streamErr
+	}
 
 	// 处理最后的响应
 	shouldSendLastResp := true
 	if err := handleLastResponse(lastStreamData, &responseId, &createAt, &systemFingerprint, &model, &usage,
-		&containStreamUsage, info, &shouldSendLastResp); err != nil {
+		&containStreamUsage, info, &shouldSendLastResp); err != nil && !miniMaxChat {
 		logger.LogError(c, common.LogText("error handling last response: %s, lastStreamData: [%s]", err.Error(), lastStreamData))
 	}
 
@@ -177,8 +262,15 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	}
 
 	if info.RelayFormat == types.RelayFormatOpenAI {
+		clientFrame := lastStreamData
+		if miniMaxChat && !shouldSendLastResp && ojson.Get(lastStreamData, "choices.0").IsObject() {
+			// 已有有效终止或输出时，隐藏未请求的 usage，而不是丢弃拒绝、工具调用或终止原因。
+			var err error
+			clientFrame, err = ojson.Delete(lastStreamData, "usage")
+			shouldSendLastResp = err == nil
+		}
 		if shouldSendLastResp {
-			_ = sendStreamData(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
+			_ = sendStreamData(c, info, clientFrame, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
 		}
 	}
 
@@ -258,7 +350,13 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
-	logger.LogDebug(c, "upstream response body: %s", responseBody)
+	if info.IsMiniMaxOpenAIChat() {
+		if apiErr := miniMaxChatError(responseBody, !miniMaxHasCompletionChoice(responseBody)); apiErr != nil {
+			return nil, apiErr
+		}
+	} else {
+		logger.LogDebug(c, "upstream response body: %s", responseBody)
+	}
 	// Unmarshal to simpleResponse
 	if info.ChannelType == constant.ChannelTypeOpenRouter && info.ChannelOtherSettings.IsOpenRouterEnterprise() {
 		// 尝试解析为 openrouter enterprise

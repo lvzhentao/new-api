@@ -284,6 +284,13 @@ func (info *RelayInfo) RequestedImageCount() int {
 	return 1
 }
 
+// IsMiniMaxOpenAIChat identifies the MiniMax endpoint that can return provider
+// failures as HTTP 200, including streams containing only usage metadata.
+func (info *RelayInfo) IsMiniMaxOpenAIChat() bool {
+	return info != nil && info.ChannelMeta != nil && info.ChannelType == constant.ChannelTypeMiniMax &&
+		info.RelayFormat == types.RelayFormatOpenAI && info.RelayMode == relayconstant.RelayModeChatCompletions
+}
+
 func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	info.ResponseModel = nil
 	info.FinalRequestRelayFormat = ""

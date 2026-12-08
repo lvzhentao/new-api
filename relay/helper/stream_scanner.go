@@ -177,6 +177,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	}
 
 	generalSettings := operation_setting.GetGeneralSetting()
+	miniMaxChat := info.IsMiniMaxOpenAIChat()
 	pingEnabled := generalSettings.PingIntervalEnabled && !info.DisablePing
 	pingInterval := time.Duration(generalSettings.PingIntervalSeconds) * time.Second
 	if pingInterval <= 0 {
@@ -240,9 +241,13 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			for {
 				select {
 				case <-pingTicker.C:
+					writeMutex.Lock()
+					if miniMaxChat && !c.Writer.Written() {
+						writeMutex.Unlock()
+						continue
+					}
 					var err error
 					func() {
-						writeMutex.Lock()
 						defer writeMutex.Unlock()
 						err = PingData(c)
 					}()
@@ -319,7 +324,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 			ticker.Reset(streamingTimeout)
 			data := scanner.Text()
-			logger.LogDebug(c, "stream scanner data: %s", data)
+			if !miniMaxChat {
+				logger.LogDebug(c, "stream scanner data: %s", data)
+			}
 
 			data, hasDataPrefix := strings.CutPrefix(data, "data:")
 			data = strings.TrimSpace(data)
