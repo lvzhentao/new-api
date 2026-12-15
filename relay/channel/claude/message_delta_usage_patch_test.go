@@ -54,10 +54,10 @@ func TestNativeClaudeReceiptIsIndependentOfRequestPassthrough(t *testing.T) {
 		r := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(r)
 		c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
-		state := &ClaudeResponseInfo{}
 		info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatClaude, ChannelMeta: &relaycommon.ChannelMeta{ChannelSetting: dto.ChannelSettings{PassThroughBodyEnabled: passthrough}}}
 		frame := `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"billing_usage":{"source":"claude_messages","claude_usage":{"input_tokens":8,"output_tokens":3}}}}`
-		require.Nil(t, HandleStreamResponseData(c, info, state, frame))
+		state := NewStream(c, info)
+		require.Nil(t, state.HandleData(c, info, frame))
 		assert.Equal(t, 3, state.Usage.CompletionTokens)
 		_, data, ok := strings.Cut(r.Body.String(), "data: ")
 		require.True(t, ok)
