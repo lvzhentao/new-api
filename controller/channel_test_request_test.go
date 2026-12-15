@@ -93,6 +93,7 @@ func TestChannelTestOpenAIChatCompatibility(t *testing.T) {
 		{name: "GPT6.1 terra", model: "gpt-6.1-terra", upstream: "gpt-6.1-terra", channelType: constant.ChannelTypeOpenAI, wantLimit: "max_completion_tokens"},
 		{name: "GPT6.2 astra", model: "gpt-6.2-astra", upstream: "gpt-6.2-astra", channelType: constant.ChannelTypeOpenAI, wantLimit: "max_completion_tokens"},
 		{name: "GPT6.3 astra", model: "gpt-6.3-astra", upstream: "gpt-6.3-astra", channelType: constant.ChannelTypeOpenAI, wantLimit: "max_completion_tokens"},
+		{name: "Azure stream alias maps to GPT6.3", model: "customer-model", upstream: "gpt-6.3-astra", channelType: constant.ChannelTypeAzure, stream: true, wantLimit: "max_completion_tokens"},
 		{name: "alias maps to GPT6", model: "customer-model", upstream: "gpt-6-astra", channelType: constant.ChannelTypeOpenAI, wantLimit: "max_completion_tokens"},
 		{name: "GPT5 alias maps to Qwen", model: "gpt-5.6-luna", upstream: "qwen-turbo", channelType: constant.ChannelTypeAli, wantLimit: "max_tokens"},
 		{name: "GPT5 stream", model: "gpt-5.6-luna", upstream: "gpt-5.6-luna", channelType: constant.ChannelTypeOpenAI, stream: true, wantLimit: "max_completion_tokens"},
@@ -205,7 +206,7 @@ func TestOpenAIChatSamplingCompatibility(t *testing.T) {
 }
 
 func TestOpenAIChatTokenLimitCompatibility(t *testing.T) {
-	for _, modelName := range []string{"gpt-5", "o3-mini", "gpt-6-astra"} {
+	for _, modelName := range []string{"gpt-5", "o3-mini", "gpt-6-astra", "gpt-6.3-astra"} {
 		for _, tt := range []struct {
 			name  string
 			input string
@@ -214,11 +215,12 @@ func TestOpenAIChatTokenLimitCompatibility(t *testing.T) {
 			{name: "omitted", input: `{}`, want: `{}`},
 			{name: "legacy only", input: `{"max_tokens":100}`, want: `{"max_completion_tokens":100}`},
 			{name: "completion only", input: `{"max_completion_tokens":50}`, want: `{"max_completion_tokens":50}`},
-			{name: "both positive stay present", input: `{"max_tokens":100,"max_completion_tokens":50}`, want: `{"max_tokens":100,"max_completion_tokens":50}`},
+			{name: "both positive prefer completion", input: `{"max_tokens":100,"max_completion_tokens":50}`, want: `{"max_completion_tokens":50}`},
 			{name: "zero completion falls back", input: `{"max_tokens":100,"max_completion_tokens":0}`, want: `{"max_completion_tokens":100}`},
-			{name: "legacy zero stays present", input: `{"max_tokens":0}`, want: `{"max_tokens":0}`},
+			{name: "legacy zero converts", input: `{"max_tokens":0}`, want: `{"max_completion_tokens":0}`},
+			{name: "legacy zero with positive completion", input: `{"max_tokens":0,"max_completion_tokens":50}`, want: `{"max_completion_tokens":50}`},
 			{name: "completion zero stays present", input: `{"max_completion_tokens":0}`, want: `{"max_completion_tokens":0}`},
-			{name: "both zero stay present", input: `{"max_tokens":0,"max_completion_tokens":0}`, want: `{"max_tokens":0,"max_completion_tokens":0}`},
+			{name: "both zero keep only completion", input: `{"max_tokens":0,"max_completion_tokens":0}`, want: `{"max_completion_tokens":0}`},
 		} {
 			t.Run(modelName+"/"+tt.name, func(t *testing.T) {
 				request := &dto.GeneralOpenAIRequest{Model: modelName, Messages: []dto.Message{{Role: "user", Content: "hi"}}}

@@ -421,11 +421,9 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	}
 
 	capabilities := dto.GetOpenAIChatCapabilities(info.UpstreamModelName, info.ReasoningEffort)
-	if capabilities.UseMaxCompletionTokens {
-		if lo.FromPtrOr(request.MaxCompletionTokens, uint(0)) == 0 && lo.FromPtrOr(request.MaxTokens, uint(0)) != 0 {
-			request.MaxCompletionTokens = request.MaxTokens
-			request.MaxTokens = nil
-		}
+	if capabilities.UseMaxCompletionTokens && request.MaxTokens != nil {
+		request.MaxCompletionTokens = lo.ToPtr(request.GetMaxTokens())
+		request.MaxTokens = nil
 	}
 	if !capabilities.SupportsTemperature {
 		request.Temperature = nil
