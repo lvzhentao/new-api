@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -314,5 +315,137 @@ func TestCloudflareEmbeddingResponseCompatibility(t *testing.T) {
 			assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
 			assert.JSONEq(t, tt.body, w.Body.String())
 		})
+	}
+}
+
+func TestChannelChatTokenFallback(t *testing.T) {
+	const rejected = `{"error":{"type":"invalid_request_error","code":"unsupported_parameter","param":"max_tokens","message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."}}`
+	const chat = "/v1/chat/completions"
+	const healthcare = "gpt-6.3-astra-healthcare"
+	for _, tc := range []struct {
+		name, target, endpoint, override string
+		stream                           bool
+		status                           int
+		failure                          string
+		wantCalls                        int
+		wantError                        bool
+	}{
+		{name: "mapped Astra", target: "gpt-6.3-astra", wantCalls: 1},
+		{name: "mapped healthcare auto", target: healthcare, wantCalls: 1},
+		{name: "explicit healthcare chat", target: healthcare, endpoint: string(constant.EndpointTypeOpenAI), wantCalls: 1},
+		{name: "new chat model", status: 400, failure: rejected, wantCalls: 2},
+		{name: "stream preserves override", stream: true, override: `{"max_tokens":39,"temperature":0.25}`, status: 400, failure: rejected, wantCalls: 2},
+		{name: "override adds legacy again", target: "gpt-6.3-astra", override: `{"max_tokens":80,"max_completion_tokens":11}`, wantCalls: 1},
+		{name: "old chat model", wantCalls: 1},
+		{name: "other parameter", status: 400, failure: strings.Replace(rejected, `"param":"max_tokens"`, `"param":"temperature"`, 1), wantCalls: 1, wantError: true},
+		{name: "no replacement hint", status: 400, failure: strings.ReplaceAll(rejected, "max_completion_tokens", "another_limit"), wantCalls: 1, wantError: true},
+		{name: "both limits rejected", status: 400, failure: strings.Replace(rejected, "Use 'max_completion_tokens' instead.", "Do not use 'max_completion_tokens' either.", 1), wantCalls: 1, wantError: true},
+		{name: "wrong error code", status: 400, failure: strings.ReplaceAll(rejected, "unsupported_parameter", "invalid_value"), wantCalls: 1, wantError: true},
+		{name: "unauthorized", status: 401, failure: rejected, wantCalls: 1, wantError: true},
+		{name: "rate limit", status: 429, failure: rejected, wantCalls: 1, wantError: true},
+		{name: "upstream failure", status: 502, failure: rejected, wantCalls: 1, wantError: true},
+		{name: "already converted", target: "gpt-6.3-astra", status: 400, failure: rejected, wantCalls: 1, wantError: true},
+		{name: "retry also fails", status: 400, failure: rejected, wantCalls: 2, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, nil)
+			defer f.closeAndWait(t)
+			if tc.target == "" {
+				tc.target = "gpt-4.1"
+			}
+			mapping, err := common.Marshal(map[string]string{"ws-billing": tc.target})
+			require.NoError(t, err)
+			f.channel.ModelMapping = lo.ToPtr(string(mapping))
+			f.channel.ParamOverride = &tc.override
+			var calls atomic.Int32
+			f.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				var body map[string]any
+				if !assert.NoError(t, common.DecodeJson(r.Body, &body)) {
+					w.WriteHeader(400)
+					return
+				}
+				assert.Equal(t, tc.target, body["model"])
+				assert.Equal(t, "Bearer upstream-first", r.Header.Get("Authorization"))
+				w.Header().Set("Content-Type", "application/json")
+				if tc.target == healthcare && tc.endpoint == "" {
+					assert.Equal(t, "/v1/responses", r.URL.Path)
+					assert.NotContains(t, body, "max_tokens")
+					assert.NotContains(t, body, "max_completion_tokens")
+					assert.Equal(t, float64(16), body["max_output_tokens"])
+					_, _ = io.WriteString(w, `{"id":"resp_test","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":10,"output_tokens":1,"total_tokens":11}}`)
+					return
+				}
+				assert.Equal(t, chat, r.URL.Path)
+				assert.Equal(t, tc.stream, body["stream"])
+				limit := float64(16)
+				if tc.stream {
+					limit = 39
+					assert.Equal(t, 0.25, body["temperature"])
+				}
+				if tc.target == "gpt-6.3-astra" && tc.override != "" {
+					limit = 11
+				}
+				if n == 1 && tc.target == "gpt-4.1" {
+					assert.Equal(t, limit, body["max_tokens"])
+					assert.NotContains(t, body, "max_completion_tokens")
+				} else {
+					assert.Equal(t, limit, body["max_completion_tokens"])
+					assert.NotContains(t, body, "max_tokens")
+				}
+				if n > 1 && tc.wantError {
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = io.WriteString(w, `{"error":{"message":"rate limited","code":"rate_limit_exceeded"}}`)
+					return
+				}
+				if tc.status != 0 && n == 1 {
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, tc.failure)
+					return
+				}
+				if tc.stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}`+"\n\ndata: [DONE]\n\n")
+				} else {
+					_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}`)
+				}
+			}
+			result := testChannel(t.Context(), f.channel, f.user.Id, "ws-billing", tc.endpoint, tc.stream)
+			assert.EqualValues(t, tc.wantCalls, calls.Load())
+			if tc.wantError {
+				require.Error(t, result.localErr)
+				require.NotNil(t, result.newAPIError)
+				assert.Equal(t, lo.Ternary(tc.wantCalls == 2, http.StatusTooManyRequests, tc.status), result.newAPIError.StatusCode)
+			} else {
+				require.NoError(t, result.localErr)
+				require.Nil(t, result.newAPIError)
+			}
+			var logs int64
+			require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("user_id = ? AND type = ?", f.user.Id, model.LogTypeConsume).Count(&logs).Error)
+			assert.EqualValues(t, lo.Ternary(tc.wantError, 0, 1), logs)
+		})
+	}
+}
+
+func TestChannelTestCompletionBody(t *testing.T) {
+	for _, tc := range []struct{ body, want string }{
+		{`{"max_tokens":0,"stream":false}`, `{"max_completion_tokens":0,"stream":false}`},
+		{`{"max_tokens":12,"max_completion_tokens":0}`, `{"max_completion_tokens":12}`},
+		{`{"max_completion_tokens":0}`, ""},
+		{`{"messages":[]}`, ""},
+	} {
+		body := []byte(tc.body)
+		alternate, err := channelTestCompletionBody(body)
+		require.NoError(t, err)
+		assert.Equal(t, tc.body, string(body))
+		if tc.want == "" {
+			assert.Nil(t, alternate)
+		} else {
+			assert.JSONEq(t, tc.want, string(alternate))
+		}
+	}
+	for _, body := range []string{`{"max_tokens":-1}`, `{"max_tokens":1.5}`, `{"max_tokens":2147483647}`, `{"max_completion_tokens":18446744073709551615}`} {
+		_, err := channelTestCompletionBody([]byte(body))
+		assert.Error(t, err, body)
 	}
 }

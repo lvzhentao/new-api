@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +30,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/reasoning"
 	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/MoeForge/moego/ojson"
@@ -42,6 +44,8 @@ type testResult struct {
 	localErr    error
 	newAPIError *types.NewAPIError
 }
+
+var completionTokenHint = regexp.MustCompile(`(?i)(?:^|[.:;!?])\s*(?:please\s+)?use\s+['"\x60]?max_completion_tokens\b`)
 
 func normalizeChannelTestEndpoint(channel *model.Channel, endpointType string) string {
 	normalized := strings.TrimSpace(endpointType)
@@ -221,6 +225,21 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		}
 	}
 
+	// 先解析最终模型再选测试协议，计费仍使用原始模型名。
+	mapped := &relaycommon.RelayInfo{OriginModelName: testModel, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: testModel}}
+	if err := helper.ModelMappedHelper(c, mapped, nil); err != nil {
+		return testResult{context: c, localErr: err, newAPIError: types.NewError(err, types.ErrorCodeChannelModelMappedError)}
+	}
+	base, healthcare := strings.CutSuffix(reasoning.BaseModelName(mapped.UpstreamModelName), "-healthcare")
+	autoHealthcare := endpointType == "" && requestPath == "/v1/chat/completions" &&
+		(channel.Type == constant.ChannelTypeOpenAI || channel.Type == constant.ChannelTypeAzure) &&
+		healthcare && strings.HasPrefix(base, "gpt-")
+	if autoHealthcare {
+		endpointType = string(constant.EndpointTypeOpenAIResponse)
+		c.Request.URL.Path = "/v1/responses"
+		c.Request.RequestURI = c.Request.URL.RequestURI()
+	}
+
 	// Determine relay format based on endpoint type or request path
 	var relayFormat types.RelayFormat
 	if endpointType != "" {
@@ -272,6 +291,9 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	}
 
 	request := buildTestRequest(testModel, endpointType, channel, isStream)
+	if responses, ok := request.(*dto.OpenAIResponsesRequest); ok && autoHealthcare {
+		responses.MaxOutputTokens = lo.ToPtr(uint(16))
+	}
 
 	info, err := relaycommon.GenRelayInfo(c, relayFormat, request, nil)
 
@@ -295,14 +317,8 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		}
 	}
 
-	err = helper.ModelMappedHelper(c, info, request)
-	if err != nil {
-		return testResult{
-			context:     c,
-			localErr:    err,
-			newAPIError: types.NewError(err, types.ErrorCodeChannelModelMappedError),
-		}
-	}
+	info.UpstreamModelName, info.IsModelMapped = mapped.UpstreamModelName, mapped.IsModelMapped
+	request.SetModelName(info.UpstreamModelName)
 	if err := helper.ApplyReasoningModelSuffix(c, info, request); err != nil {
 		return testResult{
 			context:     c,
@@ -476,37 +492,52 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		}
 	}
 
-	requestBody := bytes.NewBuffer(jsonData)
-	c.Request.Body = io.NopCloser(bytes.NewBuffer(jsonData))
-	resp, err := adaptor.DoRequest(c, info, requestBody)
-	if err != nil {
-		return testResult{
-			context:     c,
-			localErr:    err,
-			newAPIError: types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError),
+	// 使用参数覆盖后的最终 JSON。只转换 Chat 的上限，不能再次执行映射、选 Key 或参数覆盖。
+	var fallback []byte
+	if apiType == constant.APITypeOpenAI && info.RelayMode == relayconstant.RelayModeChatCompletions && relayFormat == types.RelayFormatOpenAI {
+		fallback, err = channelTestCompletionBody(jsonData)
+		if err != nil {
+			return testResult{context: c, localErr: err, newAPIError: types.NewErrorWithStatusCode(err, types.ErrorCodeChannelParamOverrideInvalid, http.StatusBadRequest)}
+		}
+		limitModel := strings.TrimSuffix(info.UpstreamModelName, "-healthcare")
+		if fallback != nil && (dto.GetOpenAIChatCapabilities(limitModel, info.ReasoningEffort).UseMaxCompletionTokens || ojson.GetBytes(jsonData, "max_completion_tokens").Exists()) {
+			jsonData, fallback = fallback, nil
 		}
 	}
+
 	var httpResp *http.Response
-	if resp != nil {
-		httpResp = resp.(*http.Response)
-		if httpResp.StatusCode != http.StatusOK {
-			err := service.RelayErrorHandler(c.Request.Context(), httpResp, true)
-			common.SysError(common.LogText(
-				"channel test bad response: channel_id=%d name=%s type=%d model=%s endpoint_type=%s status=%d err=%v",
-				channel.Id,
-				channel.Name,
-				channel.Type,
-				testModel,
-				endpointType,
-				httpResp.StatusCode,
-				err,
-			))
+	for {
+		c.Request.Body = io.NopCloser(bytes.NewReader(jsonData))
+		resp, err := adaptor.DoRequest(c, info, bytes.NewBuffer(jsonData))
+		if err != nil {
 			return testResult{
 				context:     c,
 				localErr:    err,
-				newAPIError: types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError),
+				newAPIError: types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError),
 			}
 		}
+		if resp == nil {
+			httpResp = nil
+			break
+		}
+		httpResp = resp.(*http.Response)
+		if httpResp.StatusCode == http.StatusOK {
+			break
+		}
+		apiErr := service.RelayErrorHandler(c.Request.Context(), httpResp, true)
+		// 仅对明确要求替换 max_tokens 的上游拒绝重发一次，不能按整段错误文本猜测。
+		if fallback != nil && httpResp.StatusCode == http.StatusBadRequest && ctx.Err() == nil && !c.Writer.Written() {
+			if e, ok := apiErr.RelayError.(types.OpenAIError); ok && e.Code == "unsupported_parameter" &&
+				e.Param == "max_tokens" && completionTokenHint.MatchString(e.Message) {
+				jsonData, fallback = fallback, nil
+				continue
+			}
+		}
+		common.SysError(common.LogText(
+			"channel test bad response: channel_id=%d name=%s type=%d model=%s endpoint_type=%s status=%d err=%v",
+			channel.Id, channel.Name, channel.Type, testModel, endpointType, httpResp.StatusCode, apiErr,
+		))
+		return testResult{context: c, localErr: apiErr, newAPIError: apiErr}
 	}
 	usageA, respErr := adaptor.DoResponse(c, httpResp, info)
 	if respErr != nil {
@@ -566,6 +597,33 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		localErr:    nil,
 		newAPIError: nil,
 	}
+}
+
+// channelTestCompletionBody 返回仅更名上限字段的备选请求，nil 表示没有可转换的旧字段。
+func channelTestCompletionBody(body []byte) ([]byte, error) {
+	var limit struct {
+		Legacy     *uint `json:"max_tokens"`
+		Completion *uint `json:"max_completion_tokens"`
+	}
+	if err := common.Unmarshal(body, &limit); err != nil {
+		return nil, err
+	}
+	if helper.ExceedsMaxTokensLimit(limit.Legacy, limit.Completion) {
+		return nil, errors.New("max_tokens is invalid")
+	}
+	if limit.Legacy == nil {
+		return nil, nil
+	}
+	doc := ojson.NewDoc(bytes.Clone(body))
+	if limit.Completion == nil || *limit.Completion == 0 {
+		if err := doc.SetRaw("max_completion_tokens", doc.Get("max_tokens").Raw); err != nil {
+			return nil, err
+		}
+	}
+	if err := doc.Delete("max_tokens"); err != nil {
+		return nil, err
+	}
+	return doc.Bytes(), nil
 }
 
 func attachTestBillingRequestInput(info *relaycommon.RelayInfo, request dto.Request) error {
