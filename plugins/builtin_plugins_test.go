@@ -161,8 +161,8 @@ func TestBuiltInTaskPluginResponsesAndUsageContracts(t *testing.T) {
 			actualKeys = append(actualKeys, entry.Name())
 		}
 	}
-	// Buzzy and Flowith serve images and videos without a Responses protocol.
-	allKeys := slices.Concat(expectedKeys, []string{"buzzy", "flowith"}, slices.Collect(maps.Keys(requestPluginHooks)))
+	// These image and video plugins do not claim the Responses protocol.
+	allKeys := slices.Concat(expectedKeys, []string{"buzzy", "flowith", "vlex"}, slices.Collect(maps.Keys(requestPluginHooks)))
 	slices.Sort(allKeys)
 	assert.Equal(t, allKeys, actualKeys)
 
@@ -190,6 +190,10 @@ func TestBuiltInTaskPluginResponsesAndUsageContracts(t *testing.T) {
 			assert.Equal(t, []string{"stream", "sync", "background"}, responsesClaim.Supports)
 			for _, model := range plugin.Meta.Models {
 				binding, claimed := registry.Generation().LookupEndpoint("POST", "/v1/responses", model)
+				if len(responsesClaim.Models) != 0 && !slices.Contains(responsesClaim.Models, model) {
+					assert.False(t, claimed, model)
+					continue
+				}
 				require.True(t, claimed, model)
 				assert.Same(t, plugin, binding.Plugin)
 			}
